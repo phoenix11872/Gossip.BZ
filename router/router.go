@@ -5,26 +5,26 @@ import (
 	"os"
 
 	"Gossipz.BZ/handlers"
-	"github.com/redis/go-redis/v9"
-	"github.com/rs/cors"
-	"google.golang.org/genai"
-)
-
-func ServerRoutes(rdb *redis.Client,gemini *genai.Client) http.Handler{
-	mux:= http.NewServeMux();
-	h:= handlers.NewHandler(rdb, gemini);
-	// mux.HandleFunc("POST /{userId}/document",);
-	// mux.HandleFunc("GET /api/v1/session");
-	// mux.HandleFunc("GET /api/v1/session");
-	// mux.HandleFunc("GET /api/v1/session/{sessionId}/message");
-	// mux.HandleFunc("POST /api/v1/session/{sessionId}/message");
+	ingest_service "Gossipz.BZ/internal/Service"
 	
-	clientUrl:= os.Getenv("clientUrl");
-	c:= cors.New(cors.Options{
-		AllowedOrigins: []string{clientUrl},
+	"github.com/rs/cors"
+
+)
+func ServerRoutes(ingest *ingest_service.Service) (http.Handler, error) {
+	h, err := handlers.NewHandler(ingest)
+	if err != nil {
+		return nil, err
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v1/documents", h.UploadDocument)
+	// mux.HandleFunc("GET /api/v1/search", h.SearchDocuments)
+
+	c := cors.New(cors.Options{
+		AllowedOrigins:   []string{os.Getenv("clientUrl")},
 		AllowCredentials: true,
-		AllowedMethods: []string{"GET","POST"},
-		AllowedHeaders: []string{"Content-Type","Authorization"},
+		AllowedMethods:   []string{"GET", "POST"},
+		AllowedHeaders:   []string{"Content-Type", "Authorization"},
 	})
-	return c.Handler(mux);
+	return c.Handler(mux), nil
 }

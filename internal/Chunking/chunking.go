@@ -1,137 +1,89 @@
 package chunking
 
 import (
+	"context"
 	"fmt"
+	"strings"
+
 	docs "Gossipz.BZ/internal/Documents"
+	"github.com/tmc/langchaingo/textsplitter"
 )
 
-
-type Chunks struct {
-	DocumentUid string
-	Start       int
-	End         int
-	Embeddings  []float32
+type Splitter struct {
+	name     string
+	splitter textsplitter.TextSplitter
 }
 
-type ChunkingPolicies struct {
-	Overlapping        int
-	ChunkSize          int
-	BoundaryConditions []string
+func NewMarkDownSplitter(chunkSize int, overlap int) *Splitter{
+	return &Splitter{
+		name: "markdown",
+		splitter: textsplitter.NewMarkdownTextSplitter(
+			textsplitter.WithChunkSize(chunkSize),
+			textsplitter.WithChunkOverlap(overlap),
+		),
+	}
 }
-
-func matchesBoundaryAt(content []rune, start int, boundary []rune) bool {
-	if len(boundary) == 0 || start+len(boundary) > len(content) {
-		return false
+func NewRecursiveCharacterTextSplitter(chunkSize, overlap int) *Splitter{
+	return &Splitter{
+		name: "recursive character",
+		splitter: textsplitter.NewRecursiveCharacter(
+			textsplitter.WithChunkSize(chunkSize),
+			textsplitter.WithChunkOverlap(overlap),
+		),
 	}
-	for i, r := range boundary {
-		if content[start+i] != r {
-			return false
-		}
-	}
-	return true
 }
+func (s *Splitter) Name() string {return s.name}
 
-func SimpleSlidingWindowChunker(p ChunkingPolicies, CurrentChunks Chunks) ([]Chunks, error){
-	var ans []Chunks
-	start := CurrentChunks.Start
-	end := CurrentChunks.End
-	step := p.ChunkSize - p.Overlapping
-	if step <= 0 || p.ChunkSize <= 0 {
-		return []Chunks{CurrentChunks}, fmt.Errorf("Chunk size not strictly bigger than overlap size")
+
+func (s *Splitter)Chunk(_ context.Context, doc docs.Document)([]Chunk, error){
+    parts, err:= s.splitter.SplitText(doc.Content)
+	if err!= nil{
+		return nil, fmt.Errorf("failed to split text: %w", err)
 	}
-	for i := start; i <= end; i += step {
-		chunkEnd := i + p.ChunkSize - 1
-		if chunkEnd > end {
-			chunkEnd = end
+	cursor:=0
+	lastHeading:= ""
+	out := make([]Chunk,0, len(parts))
+	for _, part:= range parts{
+		text:= strings.TrimSpace(part)
+		if text == ""{
+			continue;
 		}
-		ans = append(ans, Chunks{DocumentUid: CurrentChunks.DocumentUid, Start: i, End: chunkEnd})
-		if chunkEnd == end {
-			break
+		start, end:= locate(doc.Content, text, cursor)
+		if start>=0{
+			cursor = start + 1
 		}
-	}
-	return ans, nil
-}
-
-func SplitIntoChunksByPolicy(content []rune, p ChunkingPolicies, bI int, CurrChunk Chunks) ([]Chunks, error) {
-	currentSz := CurrChunk.End - CurrChunk.Start + 1
-	if currentSz <= p.ChunkSize {
-		return []Chunks{CurrChunk},nil
-	}
-	if bI >= len(p.BoundaryConditions) {
-		return SimpleSlidingWindowChunker(p, CurrChunk)
-	}
-
-	boundary := []rune(p.BoundaryConditions[bI])
-	if len(boundary) == 0 {
-		return SplitIntoChunksByPolicy(content, p, bI+1, CurrChunk)
-	}
-
-	chunkStart := CurrChunk.Start
-	end := CurrChunk.End
-	var newChunks []Chunks
-
-	for i := CurrChunk.Start; i <= end; i++ {
-		if matchesBoundaryAt(content, i, boundary) {
-			if chunkStart <= i-1 {
-				newChunks = append(newChunks, Chunks{
-					DocumentUid: CurrChunk.DocumentUid,
-					Start:       chunkStart,
-					End:         i - 1,
-				})
-			}
-			chunkStart = i + len(boundary)
-			i = chunkStart - 1
-		}
-	}
-
-	if chunkStart <= end {
-		newChunks = append(newChunks, Chunks{
-			DocumentUid: CurrChunk.DocumentUid,
-			Start:       chunkStart,
-			End:         end,
+		// if heading, okay := headingFor(headings, start);okay{
+		// 	lastHeading = heading
+		// }
+		out = append(out, Chunk{
+			Text: text,
+			Metadata: Metadata{
+				DocumentUid: doc.DocumentUid,
+				FileName: doc.FileName,
+				Index: len(out),
+				Start: start,
+				End: end,
+				SectionHeading: lastHeading,
+			},
 		})
 	}
-
-	if len(newChunks) == 0 {
-		return SplitIntoChunksByPolicy(content, p, bI+1, CurrChunk)
+	if len(out) == 0{
+		return nil, fmt.Errorf("no chunks found")
 	}
-
-	var finalAns []Chunks
-	for _, value := range newChunks {
-		if value.End < value.Start {
-			continue
-		}
-		goodChunks , err:= SplitIntoChunksByPolicy(content, p, bI+1, value)
-		if(err!=nil){
-			return finalAns, err
-		}
-		finalAns = append(finalAns, goodChunks...)
-	}
-	return finalAns,nil
-
-}
-
-func SubDivideIntoChunksByParagraphs(doc docs.Document, p ChunkingPolicies) {
-	_, _ = SubdivideIntoChunks(doc, p)
-}
-
-func SubdivideIntoChunks(doc docs.Document, p ChunkingPolicies) ([]Chunks, error) {
-	chunkslist := []Chunks{}
+	return out, nil
 	
-	if p.ChunkSize <= 0 {
-		return chunkslist, fmt.Errorf("chunk size must be greater than zero")
+}
+
+func locate(content string, text string, from int)(int, int){
+	if from > len(content){
+		return -1,-1
 	}
-	if p.Overlapping >= p.ChunkSize {
-		return chunkslist, fmt.Errorf("Overlapping token window cannot be greater than chunks size")
+	rel:= strings.Index(content[from:], text)
+	if rel>=0{
+		return from+rel, from + rel + len(text)
 	}
-	content := []rune(doc.Content)
-	if len(content) == 0 {
-		return chunkslist, nil
+	if abs:= strings.Index(content, text);abs>=0{
+		return abs, abs + len(text)
 	}
-	initialChunk := Chunks{
-		DocumentUid: doc.DocumentUid,
-		Start:       0,
-		End:         len(content) - 1,
-	}
-	return SplitIntoChunksByPolicy(content, p, 0, initialChunk)
+	return -1,-1
 }

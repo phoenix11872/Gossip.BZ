@@ -7,7 +7,8 @@ import (
 	"os"
 	"time"
 
-	"Gossipz.BZ/router"
+	chunking "Gossipz.BZ/internal/Chunking"
+	ingest_service "Gossipz.BZ/internal/Service"
 	"github.com/redis/go-redis/v9"
 	"google.golang.org/genai"
 )
@@ -46,7 +47,13 @@ func main() {
 	if err !=nil{
 		log.Fatalf("Could not connect to gemini api")
 	}
-	
+	const chunkSize = 1000
+	const chunkOverlap = 200
+	svc, err:= ingest_service.New(
+		chunking.NewMarkDownSplitter(chunkSize, chunkOverlap),
+		geminiClient,
+
+	)
 	srv := router.ServerRoutes(rdb, geminiClient)
 	port := os.Getenv("port")
 	if port == "" {

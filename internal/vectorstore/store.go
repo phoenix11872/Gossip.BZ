@@ -4,14 +4,19 @@ import "context"
 
 type ChunkVector struct {
 	DocumentUid string
+	FileName    string
 	Text        string
 	Vector      []float32
 	Index       int
 }
+
 type HIT struct {
-	DocumentUid string
-	Text        string
-	Distance    float32
+	DocumentUid string  `json:"documentUid"`
+	FileName    string  `json:"fileName"`
+	Text        string  `json:"text"`
+	Index       int     `json:"index"`
+	Distance    float32 `json:"distance"`
+
 }
 
 type VectorStore interface {

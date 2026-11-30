@@ -10,7 +10,7 @@ import (
 const defaultBatchSize = 100
 
 type Embedder interface {
-	EmbedDocuments(ctx context.Context, chunks [][]rune) ([][]float32, error)
+	EmbedDocuments(ctx context.Context, chunks []string) ([][]float32, error)
 }
 
 type GeminiEmbedder struct {
@@ -18,8 +18,9 @@ type GeminiEmbedder struct {
 	model     string
 	batchSize int
 	outputDim *int32
+	concurrency int
 }
-func NewGeminiEmbedder(client *genai.Client, model string, batchSize int, outputDim *int32)(*GeminiEmbedder, error){
+func NewGeminiEmbedder(client *genai.Client, model string, batchSize int, outputDim *int32, concurrency int)(*GeminiEmbedder, error){
 	if client == nil{
 		return nil, fmt.Errorf("genai client is required")
 	}
@@ -29,10 +30,12 @@ func NewGeminiEmbedder(client *genai.Client, model string, batchSize int, output
 	if batchSize <=0{
 		batchSize = defaultBatchSize
 	}
+
 	return &GeminiEmbedder{
 		client: client,
 		model: model,
 		batchSize: batchSize,
 		outputDim: outputDim,
+		concurrency: concurrency,
 	},nil
 }

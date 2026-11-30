@@ -1,18 +1,18 @@
 package handlers
 
 import (
-	"github.com/redis/go-redis/v9"
-	"google.golang.org/genai"
+	"fmt"
+
+	ingest_service "Gossipz.BZ/internal/Service"
+
 )
 type AppHandler struct{
-	RDB *redis.Client
-	Gemini *genai.Client
+	ingest *ingest_service.Service
 }
 
-func NewHandler(rdb *redis.Client, gemini *genai.Client)*AppHandler{
-	return &AppHandler{
-		RDB: rdb,
-		Gemini: gemini,
+func NewHandler(ingest *ingest_service.Service) (*AppHandler, error) {
+	if ingest == nil {
+		return nil, fmt.Errorf("ingest service is required")
 	}
+	return &AppHandler{ingest: ingest}, nil
 }
-

@@ -2,7 +2,7 @@ package vectorstore
 
 import (
 	"context"
-	"crypto/sha256"
+	
 	"encoding/binary"
 	"fmt"
 	"strconv"
@@ -49,7 +49,7 @@ func (s *RedisStore) EnsureIndex(ctx context.Context) error {
 		}, 
 		&redis.FieldSchema{
 			FieldName: "embeddings",
-			FieldType: redis.SearchFieldTypeVector
+			FieldType: redis.SearchFieldTypeVector,
 			VectorArgs: &redis.FTVectorArgs{
 				HNSWOptions: &redis.FTHNSWOptions{
 					Type: "FLOAT32",
@@ -57,7 +57,11 @@ func (s *RedisStore) EnsureIndex(ctx context.Context) error {
 					DistanceMetric: "COSINE",
 				},
 			},
-		}, 
+		},
+		&redis.FieldSchema{FieldName: "document_uid", FieldType: redis.SearchFieldTypeTag},
+		&redis.FieldSchema{FieldName: "file_name", FieldType: redis.SearchFieldTypeTag},
+		&redis.FieldSchema{FieldName: "chunk_index", FieldType: redis.SearchFieldTypeNumeric},
+		 
 	).Result()
 	if err!= nil && strings.Contains(err.Error(), "index already exists"){
 		return nil
@@ -70,9 +74,6 @@ func validateChunk(chunk ChunkVector)error{
 	}
 	if chunk.Text == ""{
 		return fmt.Errorf("text is required")
-	}
-	if len(chunk.Vector) != s.dim{
-		return fmt.Errorf("vector dimension mismatch")
 	}
 	return nil
 }
@@ -98,48 +99,68 @@ func (s *RedisStore)Upsert(ctx context.Context, chunks[]ChunkVector) error {
 		}
 		pipe.HSet(ctx, s.keyPrefix+chunkKey(chunk), 
 		"document_uid", chunk.DocumentUid, 
+		"file_name", chunk.FileName,
+		"chunk_index", chunk.Index,
 		"text", chunk.Text,
 		"embeddings", float32ToBlob(chunk.Vector))
 	}
-	_, err:= pipe.Exec(ctx);err!=nil{
-		return fmt.Errorf("failed to upsert chunks: %w", err)
+	_, err:= pipe.Exec(ctx)
+	if err!=nil{
+		return err
 	}
 	return nil
 }
 
-func (s *RedisStore) Search(ctx context.Context, query[]float32, k int)([]HIT, error){
-	if k<=0{
+func (s *RedisStore) Search(ctx context.Context, query []float32, k int) ([]HIT, error) {
+	if k <= 0 {
 		return nil, fmt.Errorf("k must be greater than 0")
 	}
-	if len(query) != s.dim{
-		return nil, fmt.Errorf("query dimension mismatch")
+	if len(query) != s.dim {
+		return nil, fmt.Errorf("query dimension mismatch: got %d, want %d", len(query), s.dim)
 	}
-	//* is wildcard pre filter which matches any document with specified requirements
-	res, err:= s.client.FTSearchWithArgs(ctx, s.indexName,
-		fmt.Sprintf("*=>[KNN %d @embeddings] $vec AS distance]",k),
-	    &redis.FTSearchOptions{
+
+	// * is the wildcard pre-filter: run KNN over every indexed chunk.
+	res, err := s.client.FTSearchWithArgs(ctx, s.indexName,
+		fmt.Sprintf("*=>[KNN %d @embeddings $vec AS distance]", k),
+		&redis.FTSearchOptions{
 			Return: []redis.FTSearchReturn{
 				{FieldName: "document_uid"},
-				{FieldName: "text"}, 
+				{FieldName: "file_name"},
+				{FieldName: "chunk_index"},
+				{FieldName: "text"},
 				{FieldName: "distance"},
 			},
-			SortBy: []redis.FTSearchSortBy{{FieldName: "distance", Asc: true}},
-			Limit: k, 
+			SortBy:         []redis.FTSearchSortBy{{FieldName: "distance", Asc: true}},
+			Limit:          k,
 			DialectVersion: 2,
 			Params: map[string]interface{}{
 				"vec": float32ToBlob(query),
 			},
 		},
 	).Result()
-	if err!= nil{
-		return nil, fmt.Errorf("failed to search: %w", err)
+	if err != nil {
+		return nil, fmt.Errorf("vector search: %w", err)
 	}
-	hits:= make([]HIT, 0, len(res.Docs))
-	for _, doc:= range res.Docs{
-		distance, err:= strconv.
+
+	hits := make([]HIT, 0, len(res.Docs))
+	for _, doc := range res.Docs {
+		distance, err := strconv.ParseFloat(doc.Fields["distance"], 32)
+		if err != nil {
+			return nil, fmt.Errorf("parse distance for %s: %w", doc.ID, err)
+		}
+		index, err := strconv.Atoi(doc.Fields["chunk_index"])
+		if err != nil {
+			return nil, fmt.Errorf("parse chunk_index for %s: %w", doc.ID, err)
+		}
+		hits = append(hits, HIT{
+			DocumentUid: doc.Fields["document_uid"],
+			FileName:    doc.Fields["file_name"],
+			Text:        doc.Fields["text"],
+			Index:       index,
+			Distance:    float32(distance),
+		})
 	}
 	return hits, nil
 }
-
 
 
