@@ -1,0 +1,124 @@
+package app
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"net/http"
+	"time"
+
+	chunking "Gossipz.BZ/internal/Chunking"
+	ingest_service "Gossipz.BZ/internal/Service"
+	"Gossipz.BZ/internal/config"
+	internalEmbeddings "Gossipz.BZ/internal/embeddings"
+	"Gossipz.BZ/internal/vectorstore"
+	"Gossipz.BZ/router"
+
+	"github.com/redis/go-redis/v9"
+	"google.golang.org/genai"
+)
+
+type App struct {
+	Server *http.Server
+	rdb    *redis.Client
+}
+
+func New(ctx context.Context, cfg config.Config) (*App, error) {
+	rdb, err := connectRedis(ctx, cfg.RedisAddr, cfg.RedisPassword)
+	if err != nil {
+		return nil, err
+	}
+
+	// Ensure Redis is closed if any later init step fails.
+	ok := false
+	defer func() {
+		if !ok {
+			_ = rdb.Close()
+		}
+	}()
+
+	embedder, err := newEmbedder(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	store, err := vectorstore.NewRedisStore(rdb, cfg.EmbeddingDim)
+	if err != nil {
+		return nil, fmt.Errorf("create vector store: %w", err)
+	}
+
+	indexCtx, cancelIndex := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelIndex()
+	if err := store.EnsureIndex(indexCtx); err != nil {
+		return nil, fmt.Errorf("ensure vector index: %w", err)
+	}
+
+	svc, err := ingest_service.New(
+		chunking.NewMarkDownSplitter(cfg.ChunkSize, cfg.ChunkOverlap),
+		embedder,
+		store,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create ingest service: %w", err)
+	}
+
+	handler, err := router.ServerRoutes(svc)
+	if err != nil {
+		return nil, fmt.Errorf("build routes: %w", err)
+	}
+
+	srv := &http.Server{
+		Addr:              ":" + cfg.Port,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		WriteTimeout:      3 * time.Minute, // must exceed the handler's 2m ingest budget
+		IdleTimeout:       60 * time.Second,
+	}
+
+	ok = true
+	return &App{Server: srv, rdb: rdb}, nil
+}
+
+func (a *App) Close() error {
+	if a.rdb != nil {
+		return a.rdb.Close()
+	}
+	return nil
+}
+
+func connectRedis(ctx context.Context, addr, password string) (*redis.Client, error) {
+	rdb := redis.NewClient(&redis.Options{
+		Addr:     addr,
+		Password: password,
+		DB:       0,
+	})
+
+	pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	if err := rdb.Ping(pingCtx).Err(); err != nil {
+		_ = rdb.Close()
+		return nil, fmt.Errorf("connect to redis at %s: %w", addr, err)
+	}
+	log.Printf("connected to redis at %s", addr)
+	return rdb, nil
+}
+
+func newEmbedder(ctx context.Context, cfg config.Config) (*internalEmbeddings.GeminiEmbedder, error) {
+	client, err := genai.NewClient(ctx, &genai.ClientConfig{
+		APIKey:  cfg.GeminiAPIKey,
+		Backend: genai.BackendGeminiAPI,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create gemini client: %w", err)
+	}
+
+	dim := int32(cfg.EmbeddingDim)
+	embedder, err := internalEmbeddings.NewGeminiEmbedder(
+		client, cfg.EmbeddingModel, cfg.EmbedBatchSize, &dim, cfg.EmbedConcurrency,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create embedder: %w", err)
+	}
+	return embedder, nil
+}
