@@ -2,7 +2,8 @@ package vectorstore
 
 import (
 	"context"
-	
+	"math"
+
 	"encoding/binary"
 	"fmt"
 	"strconv"
@@ -58,26 +59,31 @@ func (s *RedisStore) EnsureIndex(ctx context.Context) error {
 				},
 			},
 		},
-		&redis.FieldSchema{FieldName: "document_uid", FieldType: redis.SearchFieldTypeTag},
 		&redis.FieldSchema{FieldName: "file_name", FieldType: redis.SearchFieldTypeTag},
 		&redis.FieldSchema{FieldName: "chunk_index", FieldType: redis.SearchFieldTypeNumeric},
 		 
 	).Result()
-	if err!= nil && strings.Contains(err.Error(), "index already exists"){
+	if err!= nil && strings.Contains(strings.ToLower(err.Error()), "index already exists"){
 		return nil
 	}
 	return err
 }
-func validateChunk(chunk ChunkVector)error{
+func (s *RedisStore)validateChunk(chunk ChunkVector)error{
 	if chunk.DocumentUid == ""{
 		return fmt.Errorf("document uid is required")
 	}
 	if chunk.Text == ""{
 		return fmt.Errorf("text is required")
 	}
+	if chunk.Index < 0{
+		return fmt.Errorf("index is less than 0")
+	}
+	if len(chunk.Vector) != s.dim{
+		return fmt.Errorf("vector dimension mismatch")
+	}
 	return nil
 }
-func chunkKey(chunkChunkVector) string{
+func chunkKey(chunk ChunkVector) string{
 	return fmt.Sprintf("%s:%d", chunk.DocumentUid, chunk.Index)
 }
 func float32ToBlob(values []float32)[]byte{
@@ -94,7 +100,7 @@ func (s *RedisStore)Upsert(ctx context.Context, chunks[]ChunkVector) error {
 	}
 	pipe:= s.client.Pipeline()
 	for i, chunk:= range chunks{
-		if err:= validateChunk(chunk); err!= nil{
+		if err:= s.validateChunk(chunk); err!= nil{
 			return fmt.Errorf("chunk %d: %w", i, err)
 		}
 		pipe.HSet(ctx, s.keyPrefix+chunkKey(chunk), 
