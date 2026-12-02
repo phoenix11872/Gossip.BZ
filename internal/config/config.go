@@ -1,6 +1,10 @@
 package config
 
-import "os"
+import (
+	"os"
+
+	"github.com/joho/godotenv"
+)
 
 type Config struct {
 	Port             string
@@ -16,6 +20,7 @@ type Config struct {
 }
 
 func Load() Config {
+	_ = godotenv.Load()
 	return Config{
 		Port:             GetEnv("PORT", "8080"),
 		RedisAddr:        GetEnv("REDIS_ADDR", "localhost:6379"),
