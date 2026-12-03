@@ -17,6 +17,10 @@ type Config struct {
 	EmbeddingDim     int
 	EmbedBatchSize   int
 	EmbedConcurrency int
+	LLMTemperature float32
+	DefaultTopK int 
+	MaxTopK int 
+	MaxDistance float32
 }
 
 func Load() Config {
@@ -32,6 +36,10 @@ func Load() Config {
 		EmbeddingDim:     768, // must match the dim the Redis index is created with
 		EmbedBatchSize:   100,
 		EmbedConcurrency: 4,
+		LLMTemperature: 0.2, 
+		DefaultTopK: 5,
+		MaxTopK: 10,
+		MaxDistance: 0.75,
 	}
 }
 

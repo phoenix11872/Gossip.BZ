@@ -14,6 +14,7 @@ ctx context.Context,
 chunks []string)([][]float32, error){
 	return e.embedBatch(ctx, "RETRIEVAL_DOCUMENT", chunks)
 }
+
 func (e *GeminiEmbedder)EmbedQuery(ctx context.Context, query string)([]float32, error){
 	if strings.TrimSpace(query) == ""{
 		return nil, fmt.Errorf("query is empty")

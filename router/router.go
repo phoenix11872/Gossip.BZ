@@ -18,6 +18,7 @@ func ServerRoutes(ingest *ingest_service.Service) (http.Handler, error) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/v1/documents", h.UploadDocument)
+	mux.HandleFunc("POST /api/v1/ask", h.AskQuestion)
 	// mux.HandleFunc("GET /api/v1/search", h.SearchDocuments)
 
 	c := cors.New(cors.Options{

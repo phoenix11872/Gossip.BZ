@@ -11,6 +11,7 @@ import (
 	ingest_service "Gossipz.BZ/internal/Service"
 	"Gossipz.BZ/internal/config"
 	internalEmbeddings "Gossipz.BZ/internal/embeddings"
+	"Gossipz.BZ/internal/llm"
 	"Gossipz.BZ/internal/vectorstore"
 	"Gossipz.BZ/router"
 
@@ -37,9 +38,19 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 		}
 	}()
 
-	embedder, err := newEmbedder(ctx, cfg)
+	genaiClient, err := newGenAIClient(ctx, cfg)
 	if err != nil {
 		return nil, err
+	}
+
+	embedder, err := newEmbedder(genaiClient, cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	generator, err := llm.NewGeminiGenerator(genaiClient, cfg.LLMModel, cfg.LLMTemperature)
+	if err != nil {
+		return nil, fmt.Errorf("create llm generator: %w", err)
 	}
 
 	store, err := vectorstore.NewRedisStore(rdb, cfg.EmbeddingDim)
@@ -57,15 +68,20 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 		chunking.NewMarkDownSplitter(cfg.ChunkSize, cfg.ChunkOverlap),
 		embedder,
 		store,
+		generator,
+		cfg.DefaultTopK,
+		cfg.MaxTopK,
+		cfg.MaxDistance,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("create ingest service: %w", err)
+		return nil, fmt.Errorf("create service: %w", err)
 	}
-
+	
 	handler, err := router.ServerRoutes(svc)
 	if err != nil {
 		return nil, fmt.Errorf("build routes: %w", err)
 	}
+	
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,
@@ -85,7 +101,27 @@ func (a *App) Close() error {
 	}
 	return nil
 }
+func newGenAIClient(ctx context.Context, cfg config.Config) (*genai.Client, error) {
+	client, err := genai.NewClient(ctx, &genai.ClientConfig{
+		APIKey:  cfg.GeminiAPIKey,
+		Backend: genai.BackendGeminiAPI,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create gemini client: %w", err)
+	}
+	return client, nil
+}
 
+func newEmbedder(client *genai.Client, cfg config.Config) (*internalEmbeddings.GeminiEmbedder, error) {
+	dim := int32(cfg.EmbeddingDim)
+	embedder, err := internalEmbeddings.NewGeminiEmbedder(
+		client, cfg.EmbeddingModel, cfg.EmbedBatchSize, &dim, cfg.EmbedConcurrency,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create embedder: %w", err)
+	}
+	return embedder, nil
+}
 func connectRedis(ctx context.Context, addr, password string) (*redis.Client, error) {
 	rdb := redis.NewClient(&redis.Options{
 		Addr:     addr,
@@ -104,21 +140,3 @@ func connectRedis(ctx context.Context, addr, password string) (*redis.Client, er
 	return rdb, nil
 }
 
-func newEmbedder(ctx context.Context, cfg config.Config) (*internalEmbeddings.GeminiEmbedder, error) {
-	client, err := genai.NewClient(ctx, &genai.ClientConfig{
-		APIKey:  cfg.GeminiAPIKey,
-		Backend: genai.BackendGeminiAPI,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("create gemini client: %w", err)
-	}
-
-	dim := int32(cfg.EmbeddingDim)
-	embedder, err := internalEmbeddings.NewGeminiEmbedder(
-		client, cfg.EmbeddingModel, cfg.EmbedBatchSize, &dim, cfg.EmbedConcurrency,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("create embedder: %w", err)
-	}
-	return embedder, nil
-}

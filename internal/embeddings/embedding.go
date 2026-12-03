@@ -11,6 +11,7 @@ const defaultBatchSize = 100
 
 type Embedder interface {
 	EmbedDocuments(ctx context.Context, chunks []string) ([][]float32, error)
+	EmbedQuery(ctx context.Context, query string) ([]float32, error)
 }
 
 type GeminiEmbedder struct {
