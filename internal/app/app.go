@@ -13,6 +13,7 @@ import (
 	"Gossipz.BZ/internal/config"
 	internalEmbeddings "Gossipz.BZ/internal/embeddings"
 	"Gossipz.BZ/internal/llm"
+	"Gossipz.BZ/internal/session"
 	"Gossipz.BZ/internal/vectorstore"
 	"Gossipz.BZ/router"
 
@@ -69,6 +70,11 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 		return nil, fmt.Errorf("create cache metrics store: %w", err)
 	}
 
+	sessionStore, err := session.NewRedisSessionStore(rdb, cfg.SessionTTL, cfg.SessionMaxMessages)
+	if err != nil {
+		return nil, fmt.Errorf("create session store: %w", err)
+	}
+
 	indexCtx, cancelIndex := context.WithTimeout(ctx, 10*time.Second)
 	defer cancelIndex()
 	if err := store.EnsureIndex(indexCtx); err != nil {
@@ -88,10 +94,12 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 		semanticCache,
 		metricsStore,
 		costCalc,
+		sessionStore,
 		cfg.DefaultTopK,
 		cfg.MaxTopK,
 		cfg.MaxDistance,
 		cfg.CacheSimilarityThreshold,
+		cfg.SessionHistoryLimit,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create service: %w", err)

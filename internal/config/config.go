@@ -26,6 +26,9 @@ type Config struct {
 	MaxDistance              float32
 	CacheSimilarityThreshold float32
 	CacheTTL                 time.Duration
+	SessionTTL               time.Duration
+	SessionMaxMessages       int
+	SessionHistoryLimit      int
 	LLMInputCostPer1M        float64
 	LLMOutputCostPer1M       float64
 	FallbackLLMCostUSD       float64
@@ -51,6 +54,9 @@ func Load() Config {
 		MaxDistance:              0.75,
 		CacheSimilarityThreshold: GetEnvFloat32("CACHE_SIMILARITY_THRESHOLD", 0.15),
 		CacheTTL:                 GetEnvDuration("CACHE_TTL", 24*time.Hour),
+		SessionTTL:               GetEnvDuration("SESSION_TTL", 24*time.Hour),
+		SessionMaxMessages:       GetEnvInt("SESSION_MAX_MESSAGES", 20),
+		SessionHistoryLimit:      GetEnvInt("SESSION_HISTORY_LIMIT", 10),
 		LLMInputCostPer1M:        GetEnvFloat64("LLM_INPUT_COST_PER_1M", 0.15),
 		LLMOutputCostPer1M:       GetEnvFloat64("LLM_OUTPUT_COST_PER_1M", 0.60),
 		FallbackLLMCostUSD:       GetEnvFloat64("FALLBACK_LLM_COST_USD", 0.0005),
@@ -94,6 +100,18 @@ func GetEnvDuration(key string, fallback time.Duration) time.Duration {
 		return fallback
 	}
 	parsed, err := time.ParseDuration(v)
+	if err != nil || parsed <= 0 {
+		return fallback
+	}
+	return parsed
+}
+
+func GetEnvInt(key string, fallback int) int {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback
+	}
+	parsed, err := strconv.Atoi(v)
 	if err != nil || parsed <= 0 {
 		return fallback
 	}

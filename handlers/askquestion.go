@@ -7,11 +7,14 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"Gossipz.BZ/internal/session"
 )
 
 type askRequest struct {
-	Question string `json:"question"`
-	TopK     int    `json:"topK,omitempty"`
+	SessionID string `json:"sessionId,omitempty"`
+	Question  string `json:"question"`
+	TopK      int    `json:"topK,omitempty"`
 }
 
 func (h *AppHandler) AskQuestion(w http.ResponseWriter, r *http.Request) {
@@ -34,10 +37,18 @@ func (h *AppHandler) AskQuestion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	req.SessionID = strings.TrimSpace(req.SessionID)
+	if req.SessionID != "" {
+		if err := session.ValidateSessionID(req.SessionID); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 
-	result, err := h.ingest.Ask(ctx, req.Question, req.TopK)
+	result, err := h.ingest.Ask(ctx, req.SessionID, req.Question, req.TopK)
 	if err != nil {
 		log.Printf("ask question failed: %v", err)
 		writeError(w, http.StatusInternalServerError, "failed to answer question")

@@ -8,6 +8,11 @@ import (
 	"google.golang.org/genai"
 )
 
+type ChatMessage struct {
+	Role    string
+	Content string
+}
+
 type GenerateResult struct {
 	Answer           string
 	PromptTokens     int64
@@ -16,6 +21,7 @@ type GenerateResult struct {
 
 type Generator interface {
 	Generate(ctx context.Context, systemPrompt, userPrompt string) (GenerateResult, error)
+	GenerateWithHistory(ctx context.Context, systemPrompt string, history []ChatMessage, userPrompt string) (GenerateResult, error)
 }
 
 type GeminiGenerator struct {
@@ -39,6 +45,10 @@ func NewGeminiGenerator(client *genai.Client, model string, temperature float32)
 }
 
 func (g *GeminiGenerator) Generate(ctx context.Context, systemPrompt, userPrompt string) (GenerateResult, error) {
+	return g.GenerateWithHistory(ctx, systemPrompt, nil, userPrompt)
+}
+
+func (g *GeminiGenerator) GenerateWithHistory(ctx context.Context, systemPrompt string, history []ChatMessage, userPrompt string) (GenerateResult, error) {
 	if strings.TrimSpace(userPrompt) == "" {
 		return GenerateResult{}, fmt.Errorf("user prompt is empty")
 	}
@@ -49,9 +59,22 @@ func (g *GeminiGenerator) Generate(ctx context.Context, systemPrompt, userPrompt
 	if strings.TrimSpace(systemPrompt) != "" {
 		cfg.SystemInstruction = genai.NewContentFromText(systemPrompt, genai.RoleUser)
 	}
-	contents := []*genai.Content{
-		genai.NewContentFromText(userPrompt, genai.RoleUser),
+
+	contents := make([]*genai.Content, 0, len(history)+1)
+	for _, msg := range history {
+		text := strings.TrimSpace(msg.Content)
+		if text == "" {
+			continue
+		}
+		role := genai.Role(genai.RoleUser)
+		switch strings.ToLower(strings.TrimSpace(msg.Role)) {
+		case "assistant", "model":
+			role = genai.Role(genai.RoleModel)
+		}
+		contents = append(contents, genai.NewContentFromText(text, role))
 	}
+	contents = append(contents, genai.NewContentFromText(userPrompt, genai.RoleUser))
+
 	resp, err := g.client.Models.GenerateContent(ctx, g.model, contents, cfg)
 	if err != nil {
 		return GenerateResult{}, fmt.Errorf("generate content: %w", err)
