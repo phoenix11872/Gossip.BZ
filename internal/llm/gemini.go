@@ -8,16 +8,21 @@ import (
 	"google.golang.org/genai"
 )
 
+type GenerateResult struct {
+	Answer           string
+	PromptTokens     int64
+	CompletionTokens int64
+}
+
 type Generator interface {
-	Generate(ctx context.Context, systemPrompt, userPrompt string) (string, error)
+	Generate(ctx context.Context, systemPrompt, userPrompt string) (GenerateResult, error)
 }
 
 type GeminiGenerator struct {
-	client *genai.Client
-	model string
+	client      *genai.Client
+	model       string
 	temperature float32
 }
-
 
 func NewGeminiGenerator(client *genai.Client, model string, temperature float32) (*GeminiGenerator, error) {
 	if client == nil {
@@ -33,9 +38,9 @@ func NewGeminiGenerator(client *genai.Client, model string, temperature float32)
 	}, nil
 }
 
-func (g *GeminiGenerator) Generate(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
+func (g *GeminiGenerator) Generate(ctx context.Context, systemPrompt, userPrompt string) (GenerateResult, error) {
 	if strings.TrimSpace(userPrompt) == "" {
-		return "", fmt.Errorf("user prompt is empty")
+		return GenerateResult{}, fmt.Errorf("user prompt is empty")
 	}
 	temp := g.temperature
 	cfg := &genai.GenerateContentConfig{
@@ -49,12 +54,19 @@ func (g *GeminiGenerator) Generate(ctx context.Context, systemPrompt, userPrompt
 	}
 	resp, err := g.client.Models.GenerateContent(ctx, g.model, contents, cfg)
 	if err != nil {
-		return "", fmt.Errorf("generate content: %w", err)
+		return GenerateResult{}, fmt.Errorf("generate content: %w", err)
 	}
 	answer := strings.TrimSpace(resp.Text())
 	if answer == "" {
-		return "", fmt.Errorf("empty response from model")
+		return GenerateResult{}, fmt.Errorf("empty response from model")
 	}
-	return answer, nil
+	result := GenerateResult{
+		Answer: answer,
+	}
+	if resp.UsageMetadata != nil {
+		result.PromptTokens = int64(resp.UsageMetadata.PromptTokenCount)
+		result.CompletionTokens = int64(resp.UsageMetadata.CandidatesTokenCount)
+	}
+	return result, nil
 }
 

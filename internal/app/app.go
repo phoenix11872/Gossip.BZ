@@ -9,6 +9,7 @@ import (
 
 	chunking "Gossipz.BZ/internal/Chunking"
 	ingest_service "Gossipz.BZ/internal/Service"
+	"Gossipz.BZ/internal/cache"
 	"Gossipz.BZ/internal/config"
 	internalEmbeddings "Gossipz.BZ/internal/embeddings"
 	"Gossipz.BZ/internal/llm"
@@ -58,20 +59,39 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 		return nil, fmt.Errorf("create vector store: %w", err)
 	}
 
+	semanticCache, err := cache.NewRedisSemanticCache(rdb, cfg.EmbeddingDim, cfg.CacheTTL)
+	if err != nil {
+		return nil, fmt.Errorf("create semantic cache: %w", err)
+	}
+
+	metricsStore, err := cache.NewRedisMetricsStore(rdb, cfg.CacheSimilarityThreshold)
+	if err != nil {
+		return nil, fmt.Errorf("create cache metrics store: %w", err)
+	}
+
 	indexCtx, cancelIndex := context.WithTimeout(ctx, 10*time.Second)
 	defer cancelIndex()
 	if err := store.EnsureIndex(indexCtx); err != nil {
 		return nil, fmt.Errorf("ensure vector index: %w", err)
 	}
+	if err := semanticCache.EnsureIndex(indexCtx); err != nil {
+		return nil, fmt.Errorf("ensure semantic cache index: %w", err)
+	}
+
+	costCalc := cache.NewCostCalculator(cfg.LLMInputCostPer1M, cfg.LLMOutputCostPer1M, cfg.FallbackLLMCostUSD)
 
 	svc, err := ingest_service.New(
 		chunking.NewMarkDownSplitter(cfg.ChunkSize, cfg.ChunkOverlap),
 		embedder,
 		store,
 		generator,
+		semanticCache,
+		metricsStore,
+		costCalc,
 		cfg.DefaultTopK,
 		cfg.MaxTopK,
 		cfg.MaxDistance,
+		cfg.CacheSimilarityThreshold,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create service: %w", err)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 
 	docs "Gossipz.BZ/internal/Documents"
 	"Gossipz.BZ/internal/vectorstore"
@@ -58,6 +59,12 @@ func (s *Service) Ingest(ctx context.Context, doc docs.Document) (IngestResult, 
 
 	if err := s.store.Upsert(ctx, records); err != nil {
 		return IngestResult{}, fmt.Errorf("store %q: %w", doc.FileName, err)
+	}
+
+	if s.cache != nil {
+		if err := s.cache.Invalidate(ctx); err != nil {
+			log.Printf("invalidate semantic cache after ingest of %q: %v", doc.FileName, err)
+		}
 	}
 
 	return IngestResult{

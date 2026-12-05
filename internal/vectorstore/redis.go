@@ -2,12 +2,10 @@ package vectorstore
 
 import (
 	"context"
-	"math"
-
-	"encoding/binary"
 	"fmt"
 	"strconv"
-	"strings"
+
+	"Gossipz.BZ/internal/redisutil"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -63,7 +61,7 @@ func (s *RedisStore) EnsureIndex(ctx context.Context) error {
 		&redis.FieldSchema{FieldName: "chunk_index", FieldType: redis.SearchFieldTypeNumeric},
 		 
 	).Result()
-	if err!= nil && strings.Contains(strings.ToLower(err.Error()), "index already exists"){
+	if redisutil.IsIndexExistsErr(err) {
 		return nil
 	}
 	return err
@@ -86,13 +84,6 @@ func (s *RedisStore)validateChunk(chunk ChunkVector)error{
 func chunkKey(chunk ChunkVector) string{
 	return fmt.Sprintf("%s:%d", chunk.DocumentUid, chunk.Index)
 }
-func float32ToBlob(values []float32)[]byte{
-	blob:= make([]byte, 4*len(values))
-	for i, value:= range values{
-		binary.LittleEndian.PutUint32(blob[i*4:], math.Float32bits(value))
-	}
-	return blob
-}
 
 func (s *RedisStore)Upsert(ctx context.Context, chunks[]ChunkVector) error {
 	if len(chunks) == 0{
@@ -108,7 +99,7 @@ func (s *RedisStore)Upsert(ctx context.Context, chunks[]ChunkVector) error {
 		"file_name", chunk.FileName,
 		"chunk_index", chunk.Index,
 		"text", chunk.Text,
-		"embeddings", float32ToBlob(chunk.Vector))
+		"embeddings", redisutil.Float32ToBlob(chunk.Vector))
 	}
 	_, err:= pipe.Exec(ctx)
 	if err!=nil{
@@ -140,7 +131,7 @@ func (s *RedisStore) Search(ctx context.Context, query []float32, k int) ([]HIT,
 			Limit:          k,
 			DialectVersion: 2,
 			Params: map[string]interface{}{
-				"vec": float32ToBlob(query),
+				"vec": redisutil.Float32ToBlob(query),
 			},
 		},
 	).Result()

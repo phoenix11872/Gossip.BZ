@@ -2,44 +2,58 @@ package config
 
 import (
 	"os"
+	"strconv"
+	"time"
 
 	"github.com/joho/godotenv"
 )
 
 type Config struct {
-	Port             string
-	RedisAddr        string
-	RedisPassword    string
-	GeminiAPIKey     string
-	ChunkSize        int
-	ChunkOverlap     int
-	EmbeddingModel   string
-	EmbeddingDim     int
-	EmbedBatchSize   int
-	EmbedConcurrency int
-	LLMTemperature float32
-	DefaultTopK int 
-	MaxTopK int 
-	MaxDistance float32
+	Port                     string
+	RedisAddr                string
+	RedisPassword            string
+	GeminiAPIKey             string
+	ChunkSize                int
+	ChunkOverlap             int
+	EmbeddingModel           string
+	EmbeddingDim             int
+	EmbedBatchSize           int
+	EmbedConcurrency         int
+	LLMModel                 string
+	LLMTemperature           float32
+	DefaultTopK              int
+	MaxTopK                  int
+	MaxDistance              float32
+	CacheSimilarityThreshold float32
+	CacheTTL                 time.Duration
+	LLMInputCostPer1M        float64
+	LLMOutputCostPer1M       float64
+	FallbackLLMCostUSD       float64
 }
 
 func Load() Config {
 	_ = godotenv.Load()
 	return Config{
-		Port:             GetEnv("PORT", "8080"),
-		RedisAddr:        GetEnv("REDIS_ADDR", "localhost:6379"),
-		RedisPassword:    os.Getenv("REDIS_PASSWORD"),
-		GeminiAPIKey:     os.Getenv("GEMINI_API_KEY"),
-		ChunkSize:        1000,
-		ChunkOverlap:     200,
-		EmbeddingModel:   "gemini-embedding-001",
-		EmbeddingDim:     768, // must match the dim the Redis index is created with
-		EmbedBatchSize:   100,
-		EmbedConcurrency: 4,
-		LLMTemperature: 0.2, 
-		DefaultTopK: 5,
-		MaxTopK: 10,
-		MaxDistance: 0.75,
+		Port:                     GetEnv("PORT", "8080"),
+		RedisAddr:                GetEnv("REDIS_ADDR", "localhost:6379"),
+		RedisPassword:            os.Getenv("REDIS_PASSWORD"),
+		GeminiAPIKey:             os.Getenv("GEMINI_API_KEY"),
+		ChunkSize:                1000,
+		ChunkOverlap:             200,
+		EmbeddingModel:           "gemini-embedding-001",
+		EmbeddingDim:             768, // must match the dim the Redis index is created with
+		EmbedBatchSize:           100,
+		EmbedConcurrency:         4,
+		LLMModel:                 GetEnv("LLM_MODEL", "gemini-2.5-flash"),
+		LLMTemperature:           0.2,
+		DefaultTopK:              5,
+		MaxTopK:                  10,
+		MaxDistance:              0.75,
+		CacheSimilarityThreshold: GetEnvFloat32("CACHE_SIMILARITY_THRESHOLD", 0.15),
+		CacheTTL:                 GetEnvDuration("CACHE_TTL", 24*time.Hour),
+		LLMInputCostPer1M:        GetEnvFloat64("LLM_INPUT_COST_PER_1M", 0.15),
+		LLMOutputCostPer1M:       GetEnvFloat64("LLM_OUTPUT_COST_PER_1M", 0.60),
+		FallbackLLMCostUSD:       GetEnvFloat64("FALLBACK_LLM_COST_USD", 0.0005),
 	}
 }
 
@@ -48,4 +62,40 @@ func GetEnv(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func GetEnvFloat32(key string, fallback float32) float32 {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback
+	}
+	parsed, err := strconv.ParseFloat(v, 32)
+	if err != nil {
+		return fallback
+	}
+	return float32(parsed)
+}
+
+func GetEnvFloat64(key string, fallback float64) float64 {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback
+	}
+	parsed, err := strconv.ParseFloat(v, 64)
+	if err != nil {
+		return fallback
+	}
+	return parsed
+}
+
+func GetEnvDuration(key string, fallback time.Duration) time.Duration {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback
+	}
+	parsed, err := time.ParseDuration(v)
+	if err != nil || parsed <= 0 {
+		return fallback
+	}
+	return parsed
 }
