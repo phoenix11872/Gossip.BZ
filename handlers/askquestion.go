@@ -8,10 +8,12 @@ import (
 	"strings"
 	"time"
 
+	"Gossipz.BZ/internal/memory"
 	"Gossipz.BZ/internal/session"
 )
 
 type askRequest struct {
+	UserID    string `json:"userId,omitempty"`
 	SessionID string `json:"sessionId,omitempty"`
 	Question  string `json:"question"`
 	TopK      int    `json:"topK,omitempty"`
@@ -37,6 +39,14 @@ func (h *AppHandler) AskQuestion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	req.UserID = strings.TrimSpace(req.UserID)
+	if req.UserID != "" {
+		if err := memory.ValidateUserID(req.UserID); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
 	req.SessionID = strings.TrimSpace(req.SessionID)
 	if req.SessionID != "" {
 		if err := session.ValidateSessionID(req.SessionID); err != nil {
@@ -48,7 +58,7 @@ func (h *AppHandler) AskQuestion(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 
-	result, err := h.ingest.Ask(ctx, req.SessionID, req.Question, req.TopK)
+	result, err := h.ingest.Ask(ctx, req.UserID, req.SessionID, req.Question, req.TopK)
 	if err != nil {
 		log.Printf("ask question failed: %v", err)
 		writeError(w, http.StatusInternalServerError, "failed to answer question")

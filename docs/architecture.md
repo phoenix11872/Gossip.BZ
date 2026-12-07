@@ -1,40 +1,54 @@
 # Gossip.BZ Architecture and Data Flow
 
-This document explains how requests, session memory, contextual query rewriting, embeddings, semantic caching, document ingestion, and persistent metrics flow through the codebase.
+This document explains how requests, session memory, long-term agent memory (Redis Agent Memory Server), contextual query rewriting, embeddings, semantic caching, document ingestion, and persistent metrics flow through the codebase.
 
 ## End-to-End Request Flow
 
 ```mermaid
 flowchart TD
-    subgraph askFlow [POST /api/v1/ask - Session Memory, Query Rewriting, Semantic Cache, and RAG]
-        ClientAsk["POST /api/v1/ask"] --> AskHandler["handlers.AppHandler.AskQuestion\nhandlers/askquestion.go"]
+    subgraph askFlow [POST /api/v1/ask - Session Memory, Long-Term Memory, Query Rewriting, Semantic Cache, and RAG]
+        ClientAsk["POST /api/v1/ask\n(userId, sessionId, question, topK)"] --> AskHandler["handlers.AppHandler.AskQuestion\nhandlers/askquestion.go"]
         AskHandler --> SvcAsk["ingest_service.Service.Ask\ninternal/Service/ask.go"]
         SvcAsk --> LoadSession["RedisSessionStore.GetHistory\nLRANGE session:id:messages -limit -1"]
         LoadSession --> HasHistory{"Prior history\nexists?"}
-        HasHistory -->|"No (Turn 1)"| EmbedQ["GeminiEmbedder.EmbedQuery\ninternal/embeddings/Utility.go"]
+        HasHistory -->|"No (Turn 1)"| RecallMem["AgentMemoryClient.Search\nPOST /v1/long-term-memory/search\n(user_id eq userId)"]
         HasHistory -->|"Yes (Follow-up)"| RewriteQ["GeminiGenerator.Generate\nRewriteSystemPrompt"]
-        RewriteQ -->|"Fallback to raw on error"| EmbedQ
+        RewriteQ -->|"Fallback to raw on error"| RecallMem
 
-        EmbedQ --> CacheLookup["RedisSemanticCache.Lookup\ninternal/cache/redis_cache.go"]
+        RecallMem -->|"Degrade to nil on error"| EmbedQ["GeminiEmbedder.EmbedQuery\ninternal/embeddings/Utility.go"]
+        EmbedQ --> CacheGate{"len(memories) == 0?"}
+        CacheGate -->|"Yes (Generic)"| CacheLookup["RedisSemanticCache.Lookup\ninternal/cache/redis_cache.go"]
+        CacheGate -->|"No (Personalized)"| ChunkSearch["RedisStore.Search\nFT.SEARCH idx:chunks KNN k"]
+
         CacheLookup --> ReadVersion["GET cache_meta:corpus_version"]
         ReadVersion --> CacheKNN["FT.SEARCH idx:semantic_cache\n(@corpus_version:{v})=>[KNN 1 @embedding $vec AS distance]"]
         CacheKNN --> ThresholdCheck{"Match found and\ndistance <= 0.15?"}
 
         ThresholdCheck -->|"Yes (Cache Hit)"| RecHit["RedisMetricsStore.RecordHit\nRedis pipeline INCR / INCRBY"]
         RecHit --> AppendHit["RedisSessionStore.Append\nTxPipeline: RPUSH + LTRIM + EXPIRE 24h"]
-        AppendHit --> ReturnHit["Return AskResult\nsessionId, rewrittenQuestion, cached=true"]
+        AppendHit --> BgHit["scheduleMemoryExtraction\n(bounded goroutine if userId != '')"]
+        BgHit --> ReturnHit["Return AskResult\nuserId, sessionId, rewrittenQuestion, cached=true"]
 
-        ThresholdCheck -->|"No (Cache Miss)"| ChunkSearch["RedisStore.Search\nFT.SEARCH idx:chunks KNN k"]
+        ThresholdCheck -->|"No (Cache Miss)"| ChunkSearch
         ChunkSearch --> FilterHits["filterHits\ninternal/Service/ask.go"]
         FilterHits --> HasRelevant{"Relevant chunks > 0?"}
-        HasRelevant -->|"No"| ReturnEmpty["Return fallback answer\n(not cached or saved)"]
-        HasRelevant -->|"Yes"| BuildPrompt["llm.BuildRAGUserPrompt\ninternal/llm/prompt.go"]
-        BuildPrompt --> GenLLM["GeminiGenerator.GenerateWithHistory\ninternal/llm/gemini.go"]
+        HasRelevant -->|"No"| FallbackBg["scheduleMemoryExtraction (if userId != '')\nReturn fallback answer (not cached)"]
+        HasRelevant -->|"Yes"| BuildPrompt["llm.BuildRAGUserPrompt\n1. Long-Term User Memory\n2. Document Chunks"]
+        BuildPrompt --> GenLLM["GeminiGenerator.GenerateWithHistory\n3. Session Chat History (RoleUser/RoleModel)"]
         GenLLM --> CalcCost["CostCalculator.CalculateMicros\ninternal/cache/cost.go"]
-        CalcCost --> CachePut["RedisSemanticCache.Put\nPipeline: HSET cache:uuid + EXPIRE TTL"]
+        CalcCost --> CachePutGate{"len(memories) == 0?"}
+        CachePutGate -->|"Yes"| CachePut["RedisSemanticCache.Put\nPipeline: HSET cache:uuid + EXPIRE TTL"]
+        CachePutGate -->|"No (avoid cross-user leak)"| RecMiss
         CachePut --> RecMiss["RedisMetricsStore.RecordMiss\nRedis pipeline INCR / INCRBY"]
         RecMiss --> AppendMiss["RedisSessionStore.Append\nTxPipeline: RPUSH + LTRIM + EXPIRE 24h"]
-        AppendMiss --> ReturnMiss["Return AskResult\nsessionId, rewrittenQuestion, cached=false"]
+        AppendMiss --> BgExtract["scheduleMemoryExtraction (bounded goroutine)\nLLMExtractor.Extract -> AgentMemoryClient.Store\nPOST /v1/long-term-memory/"]
+        BgExtract --> ReturnMiss["Return AskResult\nuserId, sessionId, memoriesUsed, sources, cached=false"]
+    end
+
+    subgraph memoryFlow [GET / POST /api/v1/users/{userId}/memories & DELETE /api/v1/memories/{id}]
+        ClientMem["User Memory Management API"] --> MemHandler["handlers.AppHandler.GetUserMemories /\nCreateUserMemory / DeleteMemory\nhandlers/memory.go"]
+        MemHandler --> SvcMem["Service.SearchMemories / AddMemory / DeleteMemory\ninternal/Service/service.go"]
+        SvcMem --> MemClient["AgentMemoryClient\ninternal/memory/client.go\nRedis Agent Memory Server REST API"]
     end
 
     subgraph sessionFlow [GET / DELETE /api/v1/sessions/{id} - Session Management]
@@ -62,74 +76,71 @@ flowchart TD
     end
 ```
 
-## Startup and Wiring Flow
+## Startup, Wiring, and Graceful Shutdown Flow
 
 ```mermaid
 flowchart LR
-    Main["main.run\nmain.go"] --> LoadCfg["config.Load\ninternal/config/config.go"]
+    Main["main.run\nmain.go\n(signal.NotifyContext)"] --> LoadCfg["config.Load\ninternal/config/config.go"]
     LoadCfg --> AppNew["app.New\ninternal/app/app.go"]
     AppNew --> RedisPool["connectRedis\nSingle shared *redis.Client"]
     AppNew --> GenAIClient["newGenAIClient\nSingle shared *genai.Client"]
+    AppNew --> MemClient["memory.NewAgentMemoryClient\nTuned *http.Transport + /v1/health"]
     RedisPool --> ChunkStore["vectorstore.NewRedisStore\nEnsureIndex(idx:chunks)"]
     RedisPool --> SemCache["cache.NewRedisSemanticCache\nEnsureIndex(idx:semantic_cache)"]
     RedisPool --> MetricsStore["cache.NewRedisMetricsStore"]
     RedisPool --> SessionStore["session.NewRedisSessionStore\nRedis Lists + 24h TTL"]
     GenAIClient --> Embedder["embeddings.NewGeminiEmbedder"]
     GenAIClient --> Generator["llm.NewGeminiGenerator"]
+    Generator --> MemExtractor["memory.NewLLMExtractor\nReuses GeminiGenerator"]
     ChunkStore --> SvcNew["ingest_service.New\ninternal/Service/service.go"]
     SemCache --> SvcNew
     MetricsStore --> SvcNew
     SessionStore --> SvcNew
+    MemClient --> SvcNew
+    MemExtractor --> SvcNew
     Embedder --> SvcNew
     Generator --> SvcNew
     SvcNew --> Router["router.ServerRoutes\nrouter/router.go"]
-    Router --> HTTPServer["http.Server ListenAndServe\nApp.Close() closes Redis pool"]
+    Router --> HTTPServer["http.Server ListenAndServe\nShutdown -> App.Close():\nService.Close -> MemoryClient.Close -> Redis.Close"]
 ```
 
 ## Function-by-Function Breakdown
 
-### 1. Ask Question with Session Memory (`POST /api/v1/ask`)
-1. `handlers.AppHandler.AskQuestion` (`handlers/askquestion.go`): caps request body at 64 KB, decodes JSON (`question`, optional `sessionId`, optional `topK`), validates `question` and `sessionId` (`session.ValidateSessionID`), creates a 30s request context (`defer cancel()`), and calls `h.ingest.Ask`.
+### 1. Ask Question with Session + Long-Term Memory (`POST /api/v1/ask`)
+1. `handlers.AppHandler.AskQuestion` (`handlers/askquestion.go`): caps request body at 64 KB (`defer r.Body.Close()`), decodes JSON (`userId`, `sessionId`, `question`, `topK`), validates `userId` (`memory.ValidateUserID`) and `sessionId` (`session.ValidateSessionID`) via shared `redisutil.ValidateIdentifier` (`internal/redisutil/redisutil.go`), creates a 30s request context (`defer cancel()`), and calls `h.ingest.Ask`.
 2. `ingest_service.Service.Ask` (`internal/Service/ask.go`):
-   - Clamps `topK` to `[defaultTopK, maxTopK]` and starts the latency timer.
-   - Resolves `sessionId` (auto-generates a UUID if omitted) and loads recent conversation turns via `s.sessions.GetHistory(ctx, sessionID, s.sessionHistoryLimit)` (`internal/session/redis_session.go`).
-   - **Conditional query rewriting**: if prior history exists, calls `s.rewriteQuestion` (`llm.RewriteSystemPrompt` + `llm.BuildRewriteUserPrompt`) to condense pronoun-heavy follow-ups into a self-contained standalone query. Turn 1 and stateless calls skip rewriting with zero overhead.
-   - Calls `s.embedder.EmbedQuery(ctx, effectiveQuestion)` once (`internal/embeddings/Utility.go`). The resulting 768-dim float32 vector is reused across cache lookup, chunk vector search, and cache insertion.
-   - Calls `s.cache.Lookup(ctx, queryVec, s.cacheThreshold)` (`internal/cache/redis_cache.go`), which encodes the vector using `redisutil.Float32ToBlob` (`internal/redisutil/redisutil.go`) and runs a hybrid KNN search scoped to the current `corpus_version`.
-   - **On cache hit (`distance <= 0.15`)**: skips both `idx:chunks` and RAG generation, records hit metrics via `s.metrics.RecordHit`, appends `(question, match.Answer)` to session history via `s.appendSessionTurn`, and returns `AskResult` with `cached: true`.
-   - **On cache miss**: queries `s.store.Search(ctx, queryVec, k)` (`internal/vectorstore/redis.go`), filters by `maxDistance`, and if relevant chunks exist, builds the RAG prompt via `llm.BuildRAGUserPrompt` (`internal/llm/prompt.go`) and calls `s.generator.GenerateWithHistory` (`internal/llm/gemini.go`) with native Gemini multi-turn `RoleUser` / `RoleModel` contents.
-   - Extracts `PromptTokens` and `CompletionTokens` from Gemini `UsageMetadata`, converts them to integer microdollars via `s.costCalc.CalculateMicros` (`internal/cache/cost.go`), writes the cache entry under `effectiveQuestion` + TTL via `s.cache.Put`, records miss metrics via `s.metrics.RecordMiss`, appends `(question, gen.Answer)` to the session list via `s.appendSessionTurn`, and returns `AskResult`.
-   - **Fallback hygiene**: if no chunks pass `maxDistance`, returns a fallback message without writing to the semantic cache or polluting session history.
-   - **Graceful degradation**: Redis session, semantic cache, metrics, or query-rewrite failures are logged and never fail the user's question.
+   - Validates `question` and optional `userID`, clamps `topK` to `[defaultTopK, maxTopK]`, and starts the latency timer.
+   - Resolves `sessionId` (auto-generates a UUID if omitted) and loads recent conversation turns via `s.sessions.GetHistory` (`internal/session/redis_session.go`).
+   - **Conditional query rewriting**: if prior session history exists, calls `s.rewriteQuestion` (`llm.RewriteSystemPrompt` + `llm.BuildRewriteUserPrompt`) to condense follow-ups into a standalone query.
+   - **Long-term memory recall**: if `userID != ""` and `s.memories != nil`, calls `s.recallMemories` -> `AgentMemoryClient.Search` (`internal/memory/client.go`), hitting `POST /v1/long-term-memory/search` filtered by `user_id: {eq: userID}` and `namespace: {eq: gossipz}`.
+   - Calls `s.embedder.EmbedQuery(ctx, effectiveQuestion)` once (`internal/embeddings/Utility.go`).
+   - **Cache personalization isolation**: only consults and populates `s.cache` (`idx:semantic_cache`) when `len(recalledMemories) == 0`. This ensures personalized answers always respect recalled user context and never leak one user's stack/preferences into another user's cache hit.
+   - **Three-source prompt assembly**: queries `s.store.Search(ctx, queryVec, k)` (`internal/vectorstore/redis.go`), filters by `maxDistance`, assembles long-term user memories + document chunks via `llm.BuildRAGUserPrompt` (`internal/llm/prompt.go`), and passes recent session messages natively as `history` to `s.generator.GenerateWithHistory` (`internal/llm/gemini.go`).
+   - Records cost & cache telemetry, appends `(question, answer)` to session history via `s.appendSessionTurn`, and schedules bounded asynchronous long-term memory extraction via `s.scheduleMemoryExtraction`.
+   - **Pure context turn capture**: if no document chunks pass `maxDistance`, returns the fallback without polluting the semantic cache or session history, while still scheduling memory extraction if `userID != ""` so standalone statements like `"I'm working on the payments microservice in Go"` are persisted for future sessions.
+   - **Leak-free async extraction**: `scheduleMemoryExtraction` enforces a bounded concurrency semaphore (`extractSem`), tracks goroutines with `extractWG` guarded by `bgMu`, runs `LLMExtractor.Extract` (`internal/memory/extractor.go`) -> `AgentMemoryClient.Store` (`POST /v1/long-term-memory/` with `deduplicate: true`), and drains cleanly on `Service.Close(ctx)` during graceful shutdown.
 
-### 2. Session Management (`GET / DELETE /api/v1/sessions/{id}`)
-1. `handlers.AppHandler.GetSession` / `DeleteSession` (`handlers/session.go`): validates `{id}` with `session.ValidateSessionID`, creates a 5s timeout context (`defer cancel()`), and delegates to `Service.GetSessionHistory` / `Service.ClearSession`.
-2. `RedisSessionStore` (`internal/session/redis_session.go`):
-   - `GetHistory`: runs `LRANGE session:<id>:messages -limit -1` and decodes chronological JSON messages.
-   - `Append`: executes an atomic `TxPipeline` of `RPUSH` + `LTRIM -maxMessages -1` + `EXPIRE ttl` (`SESSION_TTL`, default `24h`) to keep memory bounded and slide the expiration window forward on every turn.
-   - `Delete`: executes `DEL session:<id>:messages`.
+### 2. Long-Term Memory Management (`GET / POST /api/v1/users/{userId}/memories`, `DELETE /api/v1/memories/{id}`)
+1. `handlers.AppHandler.GetUserMemories` / `CreateUserMemory` / `DeleteMemory` (`handlers/memory.go`): validates `userId`/`id` with `memory.ValidateUserID` / `memory.ValidateMemoryID`, caps request body size, creates a 10s context (`defer cancel()`), and delegates to `Service.SearchMemories` / `AddMemory` / `DeleteMemory` (`internal/Service/service.go`).
+2. `AgentMemoryClient` (`internal/memory/client.go`): communicates over a dedicated tuned `*http.Client` + `*http.Transport` with bounded response reads (`io.LimitReader`), strict `defer resp.Body.Close()`, and `Close()` releasing idle connections.
 
-### 3. Document Upload and Cache Invalidation (`POST /api/v1/documents`)
-1. `handlers.AppHandler.UploadDocument` (`handlers/fileIngestion.go`): enforces a 20 MB upload limit, cleans up multipart temp files (`defer r.MultipartForm.RemoveAll()`), closes the uploaded file (`defer file.Close()`), and calls `h.ingest.IngestReader`.
-2. `ingest_service.Service.Ingest` (`internal/Service/ingest.go`): splits markdown via `s.chunker.Chunk`, embeds chunks concurrently via `s.embedder.EmbedDocuments`, pipelines `HSET` writes into `idx:chunks` via `s.store.Upsert`, and calls `s.cache.Invalidate(ctx)`.
-3. `RedisSemanticCache.Invalidate` (`internal/cache/redis_cache.go`): executes `INCR cache_meta:corpus_version`. This logically invalidates all cached answers created against earlier document sets in O(1) without blocking Redis with `KEYS`/`SCAN`; old entries expire automatically via TTL.
+### 3. Session Management (`GET / DELETE /api/v1/sessions/{id}`)
+1. `handlers.AppHandler.GetSession` / `DeleteSession` (`handlers/session.go`): validates `{id}` with `session.ValidateSessionID`, creates a 5s timeout context (`defer cancel()`), and delegates to `Service.GetSessionHistory` / `ClearSession`.
+2. `RedisSessionStore` (`internal/session/redis_session.go`): uses `LRANGE`, atomic `TxPipeline` (`RPUSH` + `LTRIM` + `EXPIRE 24h`), and `DEL`.
 
-### 4. Persistent Metrics (`GET /metrics`)
-1. `handlers.AppHandler.GetMetrics` (`handlers/metrics.go`): creates a 5s timeout context (`defer cancel()`) and calls `h.ingest.Metrics`.
-2. `RedisMetricsStore.Snapshot` (`internal/cache/redis_metrics.go`): executes a single `MGET` across all 8 Redis counter keys and calls `BuildMetricsSnapshot` to derive hit rate, average latencies, speedup factor, estimated cost savings, and total LLM spend.
+### 4. Document Upload and Cache Invalidation (`POST /api/v1/documents`)
+1. `handlers.AppHandler.UploadDocument` (`handlers/fileIngestion.go`) -> `Service.IngestReader` -> `Service.Ingest` (`internal/Service/ingest.go`).
+2. Splits markdown, embeds chunks concurrently, upserts into `idx:chunks`, and executes `INCR cache_meta:corpus_version` for O(1) cache invalidation.
 
-## Redis Data Model
+### 5. Persistent Metrics (`GET /metrics`)
+1. `handlers.AppHandler.GetMetrics` (`handlers/metrics.go`) -> `Service.Metrics` -> `RedisMetricsStore.Snapshot` (`internal/cache/redis_metrics.go`).
 
-- **Session Memory Lists (`session:<sessionId>:messages`)**:
-  - Redis List storing chronological JSON-encoded `session.Message` entries (`role`, `content`, `timestamp`).
-  - Bounded via `LTRIM -SESSION_MAX_MESSAGES -1` (default `20` messages = 10 turns) inside an atomic `TxPipeline`.
-  - Automatic cleanup via sliding `EXPIRE` (`SESSION_TTL`, default `24h`) refreshed on every append.
-- **Chunk Vector Index (`idx:chunks`, prefix `chunk:`)**:
-  - Fields: `document_uid` (TAG), `file_name` (TAG), `chunk_index` (NUMERIC), `text` (TEXT), `embeddings` (HNSW FLOAT32 COSINE, dim 768).
-- **Semantic Cache Index (`idx:semantic_cache`, prefix `cache:`)**:
-  - Fields: `question` (TEXT), `answer` (TEXT), `sources` (TEXT NOINDEX, JSON), `corpus_version` (TAG), `embedding` (HNSW FLOAT32 COSINE, dim 768), `prompt_tokens` (NUMERIC), `completion_tokens` (NUMERIC), `llm_cost_micros` (NUMERIC), `created_at` (NUMERIC).
-  - Key expiration: every `cache:<uuid>` hash receives `EXPIRE` (`CACHE_TTL`, default `24h`) in the same pipeline as `HSET`.
-- **Corpus Version Counter**:
-  - `cache_meta:corpus_version` (non-overlapping prefix outside `cache:`, incremented via `INCR` on ingest).
-- **Persistent Telemetry Counters (`INCR` / `INCRBY`)**:
-  - `metrics:cache:hits`, `metrics:cache:misses`, `metrics:cache:hit_latency_us`, `metrics:cache:miss_latency_us`, `metrics:cache:saved_cost_micros`, `metrics:cache:saved_prompt_tokens`, `metrics:cache:saved_completion_tokens`, `metrics:cache:total_llm_cost_micros`.
+## Infrastructure and Redis Data Model
+
+- **Docker Compose (`docker-compose.yml`)**:
+  - `redis` (`redis/redis-stack:latest`, ports `6379` & `8001`): shared Redis instance backing chunks, semantic cache, metrics, sessions, and Redis Agent Memory Server.
+  - `agent-memory-server` (`redislabs/agent-memory-server:0.15.2`, port `8000`): runs with `--task-backend=asyncio`, LiteLLM + Gemini (`GENERATION_MODEL=gemini/gemini-2.5-flash`, `EMBEDDING_MODEL=gemini/gemini-embedding-001`, `REDISVL_VECTOR_DIMENSIONS=3072`), topic extraction, NER, deduplication, and semantic memory search.
+- **Session Memory Lists (`session:<sessionId>:messages`)**: bounded Redis List (`LTRIM -SESSION_MAX_MESSAGES -1`) with sliding `EXPIRE` (`24h`).
+- **Chunk Vector Index (`idx:chunks`, prefix `chunk:`)**: HNSW FLOAT32 COSINE (dim 768).
+- **Semantic Cache Index (`idx:semantic_cache`, prefix `cache:`)**: HNSW FLOAT32 COSINE (dim 768) scoped by `corpus_version` with per-key TTL (`24h`).
+- **Long-Term Memory Indices (managed by Redis Agent Memory Server)**: vector-indexed memories with `user_id`, `session_id`, `namespace`, `memory_type` (`semantic` / `episodic`), `topics`, and `entities`.

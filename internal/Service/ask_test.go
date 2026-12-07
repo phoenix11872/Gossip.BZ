@@ -3,6 +3,8 @@ package ingest_service
 import (
 	"context"
 	"errors"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -10,6 +12,7 @@ import (
 	docs "Gossipz.BZ/internal/Documents"
 	"Gossipz.BZ/internal/cache"
 	"Gossipz.BZ/internal/llm"
+	"Gossipz.BZ/internal/memory"
 	"Gossipz.BZ/internal/session"
 	"Gossipz.BZ/internal/vectorstore"
 )
@@ -56,6 +59,7 @@ func (m *mockStore) Search(_ context.Context, _ []float32, _ int) ([]vectorstore
 }
 
 type mockGenerator struct {
+	mu               sync.Mutex
 	result           llm.GenerateResult
 	rewriteResult    llm.GenerateResult
 	rewriteErr       error
@@ -67,17 +71,24 @@ type mockGenerator struct {
 }
 
 func (m *mockGenerator) Generate(_ context.Context, systemPrompt, userPrompt string) (llm.GenerateResult, error) {
+	m.mu.Lock()
 	if systemPrompt == llm.RewriteSystemPrompt {
 		m.rewriteCalls++
-		if m.rewriteErr != nil {
-			return llm.GenerateResult{}, m.rewriteErr
+		err := m.rewriteErr
+		res := m.rewriteResult
+		m.mu.Unlock()
+		if err != nil {
+			return llm.GenerateResult{}, err
 		}
-		return m.rewriteResult, nil
+		return res, nil
 	}
+	m.mu.Unlock()
 	return m.GenerateWithHistory(context.Background(), systemPrompt, nil, userPrompt)
 }
 
 func (m *mockGenerator) GenerateWithHistory(_ context.Context, systemPrompt string, history []llm.ChatMessage, userPrompt string) (llm.GenerateResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.calls++
 	m.lastSystemPrompt = systemPrompt
 	m.lastHistory = append([]llm.ChatMessage(nil), history...)
@@ -179,6 +190,106 @@ func (m *mockSessionStore) Delete(_ context.Context, sessionID string) error {
 	return nil
 }
 
+type mockMemoryStore struct {
+	mu          sync.Mutex
+	records     []memory.Record
+	searchErr   error
+	storeErr    error
+	deleteErr   error
+	searchCalls int
+	storeCalls  int
+	deleteCalls int
+	lastSearch  memory.SearchParams
+	deletedIDs  []string
+}
+
+func (m *mockMemoryStore) Search(_ context.Context, params memory.SearchParams) ([]memory.Record, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.searchCalls++
+	m.lastSearch = params
+	if m.searchErr != nil {
+		return nil, m.searchErr
+	}
+	var out []memory.Record
+	for _, r := range m.records {
+		if params.UserID != "" && r.UserID != params.UserID {
+			continue
+		}
+		out = append(out, r)
+		if params.Limit > 0 && len(out) >= params.Limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (m *mockMemoryStore) Store(_ context.Context, records []memory.Record) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.storeCalls++
+	if m.storeErr != nil {
+		return m.storeErr
+	}
+	m.records = append(m.records, records...)
+	return nil
+}
+
+func (m *mockMemoryStore) Delete(_ context.Context, memoryIDs []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.deleteCalls++
+	if m.deleteErr != nil {
+		return m.deleteErr
+	}
+	m.deletedIDs = append(m.deletedIDs, memoryIDs...)
+	toDelete := make(map[string]struct{}, len(memoryIDs))
+	for _, id := range memoryIDs {
+		toDelete[id] = struct{}{}
+	}
+	remaining := m.records[:0]
+	for _, r := range m.records {
+		if _, ok := toDelete[r.ID]; !ok {
+			remaining = append(remaining, r)
+		}
+	}
+	m.records = remaining
+	return nil
+}
+
+func (m *mockMemoryStore) Health(_ context.Context) error { return nil }
+func (m *mockMemoryStore) Close() error                   { return nil }
+
+type mockMemoryExtractor struct {
+	mu      sync.Mutex
+	records []memory.Record
+	err     error
+	calls   int
+	delay   time.Duration
+}
+
+func (m *mockMemoryExtractor) Extract(ctx context.Context, _, _ string) ([]memory.Record, error) {
+	m.mu.Lock()
+	m.calls++
+	delay := m.delay
+	err := m.err
+	out := make([]memory.Record, len(m.records))
+	copy(out, m.records)
+	m.mu.Unlock()
+
+	if delay > 0 {
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func TestServiceAsk_CacheHitSkipsVectorStoreAndLLM(t *testing.T) {
 	emb := &mockEmbedder{queryVec: []float32{0.1, 0.2, 0.3}}
 	store := &mockStore{}
@@ -200,12 +311,13 @@ func TestServiceAsk_CacheHitSkipsVectorStoreAndLLM(t *testing.T) {
 	calc := cache.NewCostCalculator(0.15, 0.60, 0.0005)
 	sessions := newMockSessionStore()
 
-	svc, err := New(&mockChunker{}, emb, store, gen, semCache, metrics, calc, sessions, 5, 10, 0.75, 0.15, 10)
+	svc, err := New(&mockChunker{}, emb, store, gen, semCache, metrics, calc, sessions, 5, 10, 0.75, 0.15, 10, MemoryOptions{})
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
+	defer svc.Close(context.Background())
 
-	res, err := svc.Ask(context.Background(), "sess-1", "Tell me about Gossip.BZ", 5)
+	res, err := svc.Ask(context.Background(), "", "sess-1", "Tell me about Gossip.BZ", 5)
 	if err != nil {
 		t.Fatalf("Ask() error = %v", err)
 	}
@@ -258,12 +370,13 @@ func TestServiceAsk_CacheMissRunsRAGAndPopulatesCache(t *testing.T) {
 	calc := cache.NewCostCalculator(0.15, 0.60, 0.0005)
 	sessions := newMockSessionStore()
 
-	svc, err := New(&mockChunker{}, emb, store, gen, semCache, metrics, calc, sessions, 5, 10, 0.75, 0.15, 10)
+	svc, err := New(&mockChunker{}, emb, store, gen, semCache, metrics, calc, sessions, 5, 10, 0.75, 0.15, 10, MemoryOptions{})
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
+	defer svc.Close(context.Background())
 
-	res, err := svc.Ask(context.Background(), "", "What is in sample?", 5)
+	res, err := svc.Ask(context.Background(), "", "", "What is in sample?", 5)
 	if err != nil {
 		t.Fatalf("Ask() error = %v", err)
 	}
@@ -311,12 +424,13 @@ func TestServiceAsk_MultiTurnFollowUpRewritesQueryAndUsesHistory(t *testing.T) {
 	calc := cache.NewCostCalculator(0.15, 0.60, 0.0005)
 	sessions := newMockSessionStore()
 
-	svc, err := New(&mockChunker{}, emb, store, gen, semCache, metrics, calc, sessions, 5, 10, 0.75, 0.15, 10)
+	svc, err := New(&mockChunker{}, emb, store, gen, semCache, metrics, calc, sessions, 5, 10, 0.75, 0.15, 10, MemoryOptions{})
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
+	defer svc.Close(context.Background())
 
-	res1, err := svc.Ask(context.Background(), "auth-chat", "What is the authentication flow?", 5)
+	res1, err := svc.Ask(context.Background(), "", "auth-chat", "What is the authentication flow?", 5)
 	if err != nil {
 		t.Fatalf("Turn 1 Ask() error = %v", err)
 	}
@@ -328,7 +442,7 @@ func TestServiceAsk_MultiTurnFollowUpRewritesQueryAndUsesHistory(t *testing.T) {
 	}
 
 	gen.result.Answer = "Send your refresh_token to POST /token/refresh [auth.md]."
-	res2, err := svc.Ask(context.Background(), "auth-chat", "How do I refresh the token?", 5)
+	res2, err := svc.Ask(context.Background(), "", "auth-chat", "How do I refresh the token?", 5)
 	if err != nil {
 		t.Fatalf("Turn 2 Ask() error = %v", err)
 	}
@@ -356,6 +470,189 @@ func TestServiceAsk_MultiTurnFollowUpRewritesQueryAndUsesHistory(t *testing.T) {
 	}
 }
 
+func TestServiceAsk_LongTermMemoryPersistsAcrossSessionsAndBypassesGlobalCache(t *testing.T) {
+	emb := &mockEmbedder{queryVec: []float32{0.1, 0.2, 0.3}}
+	store := &mockStore{
+		hits: []vectorstore.HIT{
+			{DocumentUid: "doc-1", FileName: "auth.md", Text: "Verify JWT signatures using JWKS.", Distance: 0.2},
+		},
+	}
+	gen := &mockGenerator{
+		result: llm.GenerateResult{
+			Answer:           "Here is how to verify JWTs in Go for your payments microservice [auth.md].",
+			PromptTokens:     1200,
+			CompletionTokens: 250,
+		},
+	}
+	semCache := &mockCache{
+		match: &cache.Match{
+			Entry: cache.Entry{
+				Question: "How do I verify JWTs?",
+				Answer:   "Generic cached answer.",
+			},
+			Distance: 0.05,
+		},
+	}
+	metrics := &mockMetrics{}
+	calc := cache.NewCostCalculator(0.15, 0.60, 0.0005)
+	sessions := newMockSessionStore()
+	memStore := &mockMemoryStore{}
+	extractor := &mockMemoryExtractor{
+		records: []memory.Record{
+			{
+				ID:         "mem-go-payments",
+				Text:       "User is working on the payments microservice in Go",
+				MemoryType: memory.MemoryTypeSemantic,
+				Topics:     []string{"go", "payments"},
+				Entities:   []string{"Go"},
+			},
+		},
+	}
+
+	svc, err := New(
+		&mockChunker{}, emb, store, gen, semCache, metrics, calc, sessions,
+		5, 10, 0.75, 0.15, 10,
+		MemoryOptions{
+			Store:             memStore,
+			Extractor:         extractor,
+			SearchLimit:       5,
+			DistanceThreshold: 0.45,
+			ExtractTimeout:    5 * time.Second,
+		},
+	)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer svc.Close(context.Background())
+
+	res1, err := svc.Ask(context.Background(), "alice", "session-1", "I'm working on the payments microservice in Go. How do I verify JWTs?", 5)
+	if err != nil {
+		t.Fatalf("Session 1 Ask() error = %v", err)
+	}
+	if res1.UserID != "alice" {
+		t.Fatalf("expected UserID=alice, got %q", res1.UserID)
+	}
+	svc.WaitForBackgroundTasks()
+
+	memStore.mu.Lock()
+	storedCount := len(memStore.records)
+	storedUser := ""
+	storedSess := ""
+	if storedCount > 0 {
+		storedUser = memStore.records[0].UserID
+		storedSess = memStore.records[0].SessionID
+	}
+	memStore.mu.Unlock()
+
+	if storedCount != 1 || storedUser != "alice" || storedSess != "session-1" {
+		t.Fatalf("expected 1 extracted memory tagged for alice/session-1, got count=%d user=%q sess=%q", storedCount, storedUser, storedSess)
+	}
+
+	lookupBefore := semCache.lookupCalls
+	putBefore := semCache.putCalls
+	res2, err := svc.Ask(context.Background(), "alice", "session-2", "How do I verify JWTs?", 5)
+	if err != nil {
+		t.Fatalf("Session 2 Ask() error = %v", err)
+	}
+	svc.WaitForBackgroundTasks()
+
+	if res2.Cached {
+		t.Fatalf("expected personalized answer to bypass global semantic cache")
+	}
+	if semCache.lookupCalls != lookupBefore || semCache.putCalls != putBefore {
+		t.Fatalf("expected global semantic cache lookup and put to be skipped when long-term memories are present")
+	}
+	if len(res2.MemoriesUsed) != 1 || !strings.Contains(res2.MemoriesUsed[0].Text, "payments microservice in Go") {
+		t.Fatalf("expected recalled memory in AskResult.MemoriesUsed, got %+v", res2.MemoriesUsed)
+	}
+	if !strings.Contains(gen.lastUserPrompt, "Long-Term User Memory:") || !strings.Contains(gen.lastUserPrompt, "payments microservice in Go") {
+		t.Fatalf("expected long-term memory injected into RAG prompt, got:\n%s", gen.lastUserPrompt)
+	}
+	if !strings.Contains(gen.lastUserPrompt, "Source: auth.md") {
+		t.Fatalf("expected document chunk in RAG prompt, got:\n%s", gen.lastUserPrompt)
+	}
+}
+
+func TestServiceAsk_CapturesContextEvenWhenNoDocumentsMatch(t *testing.T) {
+	emb := &mockEmbedder{queryVec: []float32{0.1, 0.2, 0.3}}
+	store := &mockStore{
+		hits: []vectorstore.HIT{
+			{DocumentUid: "doc-1", FileName: "sample.md", Text: "Irrelevant", Distance: 0.95},
+		},
+	}
+	gen := &mockGenerator{}
+	memStore := &mockMemoryStore{}
+	extractor := &mockMemoryExtractor{
+		records: []memory.Record{
+			{ID: "mem-py", Text: "User prefers Python examples", MemoryType: memory.MemoryTypeSemantic},
+		},
+	}
+
+	svc, err := New(
+		&mockChunker{}, emb, store, gen, nil, nil, cache.CostCalculator{}, newMockSessionStore(),
+		5, 10, 0.75, 0.15, 10,
+		MemoryOptions{Store: memStore, Extractor: extractor},
+	)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer svc.Close(context.Background())
+
+	res, err := svc.Ask(context.Background(), "bob", "sess-ctx", "Remember that I prefer Python examples.", 5)
+	if err != nil {
+		t.Fatalf("Ask() error = %v", err)
+	}
+	svc.WaitForBackgroundTasks()
+
+	if res.Cached || len(res.Sources) != 0 {
+		t.Fatalf("expected fallback with 0 sources")
+	}
+	memStore.mu.Lock()
+	defer memStore.mu.Unlock()
+	if len(memStore.records) != 1 || memStore.records[0].UserID != "bob" {
+		t.Fatalf("expected user context to be stored even when no document chunks matched, got %+v", memStore.records)
+	}
+}
+
+func TestServiceAsk_GracefulDegradationOnMemoryErrors(t *testing.T) {
+	emb := &mockEmbedder{queryVec: []float32{0.1, 0.2, 0.3}}
+	store := &mockStore{
+		hits: []vectorstore.HIT{
+			{DocumentUid: "doc-1", FileName: "sample.md", Text: "Chunk", Distance: 0.2},
+		},
+	}
+	gen := &mockGenerator{
+		result: llm.GenerateResult{Answer: "Answer despite memory outage"},
+	}
+	memStore := &mockMemoryStore{
+		searchErr: errors.New("memory server down"),
+		storeErr:  errors.New("memory server down"),
+	}
+	extractor := &mockMemoryExtractor{
+		err: errors.New("extractor timeout"),
+	}
+
+	svc, err := New(
+		&mockChunker{}, emb, store, gen, nil, nil, cache.CostCalculator{}, nil,
+		5, 10, 0.75, 0.15, 10,
+		MemoryOptions{Store: memStore, Extractor: extractor},
+	)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer svc.Close(context.Background())
+
+	res, err := svc.Ask(context.Background(), "alice", "", "Question during memory outage", 5)
+	if err != nil {
+		t.Fatalf("Ask() should degrade gracefully when memory server fails, got %v", err)
+	}
+	svc.WaitForBackgroundTasks()
+
+	if res.Answer != "Answer despite memory outage" {
+		t.Fatalf("unexpected Answer: %q", res.Answer)
+	}
+}
+
 func TestServiceAsk_GracefulDegradationOnSessionAndRewriteErrors(t *testing.T) {
 	emb := &mockEmbedder{queryVec: []float32{0.1, 0.2, 0.3}}
 	store := &mockStore{
@@ -377,12 +674,13 @@ func TestServiceAsk_GracefulDegradationOnSessionAndRewriteErrors(t *testing.T) {
 	}
 	sessions.appendErr = errors.New("redis write failed")
 
-	svc, err := New(&mockChunker{}, emb, store, gen, semCache, metrics, calc, sessions, 5, 10, 0.75, 0.15, 10)
+	svc, err := New(&mockChunker{}, emb, store, gen, semCache, metrics, calc, sessions, 5, 10, 0.75, 0.15, 10, MemoryOptions{})
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
+	defer svc.Close(context.Background())
 
-	res, err := svc.Ask(context.Background(), "sess-err", "Follow-up question", 5)
+	res, err := svc.Ask(context.Background(), "", "sess-err", "Follow-up question", 5)
 	if err != nil {
 		t.Fatalf("Ask() should degrade gracefully on rewrite/append errors, got %v", err)
 	}
@@ -394,7 +692,7 @@ func TestServiceAsk_GracefulDegradationOnSessionAndRewriteErrors(t *testing.T) {
 	}
 
 	sessions.getErr = errors.New("redis read timeout")
-	res2, err := svc.Ask(context.Background(), "sess-err", "Another question", 5)
+	res2, err := svc.Ask(context.Background(), "", "sess-err", "Another question", 5)
 	if err != nil {
 		t.Fatalf("Ask() should degrade gracefully on session read error, got %v", err)
 	}
@@ -416,12 +714,13 @@ func TestServiceAsk_DoesNotCacheOrRecordEmptyFallback(t *testing.T) {
 	calc := cache.NewCostCalculator(0.15, 0.60, 0.0005)
 	sessions := newMockSessionStore()
 
-	svc, err := New(&mockChunker{}, emb, store, gen, semCache, metrics, calc, sessions, 5, 10, 0.75, 0.15, 10)
+	svc, err := New(&mockChunker{}, emb, store, gen, semCache, metrics, calc, sessions, 5, 10, 0.75, 0.15, 10, MemoryOptions{})
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
+	defer svc.Close(context.Background())
 
-	res, err := svc.Ask(context.Background(), "sess-empty", "Unrelated question", 5)
+	res, err := svc.Ask(context.Background(), "", "sess-empty", "Unrelated question", 5)
 	if err != nil {
 		t.Fatalf("Ask() error = %v", err)
 	}
@@ -448,12 +747,13 @@ func TestServiceAsk_GracefulDegradationOnCacheError(t *testing.T) {
 	metrics := &mockMetrics{}
 	calc := cache.NewCostCalculator(0.15, 0.60, 0.0005)
 
-	svc, err := New(&mockChunker{}, emb, store, gen, semCache, metrics, calc, nil, 5, 10, 0.75, 0.15, 10)
+	svc, err := New(&mockChunker{}, emb, store, gen, semCache, metrics, calc, nil, 5, 10, 0.75, 0.15, 10, MemoryOptions{})
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
+	defer svc.Close(context.Background())
 
-	res, err := svc.Ask(context.Background(), "", "Question during cache outage", 5)
+	res, err := svc.Ask(context.Background(), "", "", "Question during cache outage", 5)
 	if err != nil {
 		t.Fatalf("Ask() should degrade gracefully, got error: %v", err)
 	}
@@ -469,10 +769,11 @@ func TestServiceSessionLifecycle(t *testing.T) {
 		{Role: session.RoleAssistant, Content: "Hello"},
 	}
 
-	svc, err := New(&mockChunker{}, &mockEmbedder{}, &mockStore{}, &mockGenerator{}, nil, nil, cache.CostCalculator{}, sessions, 5, 10, 0.75, 0.15, 10)
+	svc, err := New(&mockChunker{}, &mockEmbedder{}, &mockStore{}, &mockGenerator{}, nil, nil, cache.CostCalculator{}, sessions, 5, 10, 0.75, 0.15, 10, MemoryOptions{})
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
+	defer svc.Close(context.Background())
 
 	history, err := svc.GetSessionHistory(context.Background(), "demo-1")
 	if err != nil {
@@ -498,6 +799,77 @@ func TestServiceSessionLifecycle(t *testing.T) {
 	}
 }
 
+func TestServiceMemoryLifecycleAndCloseDrain(t *testing.T) {
+	memStore := &mockMemoryStore{}
+	extractor := &mockMemoryExtractor{
+		delay: 40 * time.Millisecond,
+		records: []memory.Record{
+			{ID: "bg-1", Text: "User builds Go services", MemoryType: memory.MemoryTypeSemantic},
+		},
+	}
+	emb := &mockEmbedder{queryVec: []float32{0.1, 0.2, 0.3}}
+	store := &mockStore{
+		hits: []vectorstore.HIT{{FileName: "a.md", Text: "info", Distance: 0.1}},
+	}
+	gen := &mockGenerator{result: llm.GenerateResult{Answer: "ok"}}
+
+	svc, err := New(
+		&mockChunker{}, emb, store, gen, nil, nil, cache.CostCalculator{}, nil,
+		5, 10, 0.75, 0.15, 10,
+		MemoryOptions{Store: memStore, Extractor: extractor, ExtractTimeout: 2 * time.Second},
+	)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	added, err := svc.AddMemory(context.Background(), "alice", "User prefers Go", "semantic", []string{"go"}, []string{"Go"})
+	if err != nil {
+		t.Fatalf("AddMemory() error = %v", err)
+	}
+	if added.ID == "" || added.UserID != "alice" {
+		t.Fatalf("unexpected added memory: %+v", added)
+	}
+
+	found, err := svc.SearchMemories(context.Background(), "alice", "Go", 5)
+	if err != nil {
+		t.Fatalf("SearchMemories() error = %v", err)
+	}
+	if len(found) != 1 || found[0].ID != added.ID {
+		t.Fatalf("unexpected SearchMemories result: %+v", found)
+	}
+
+	if err := svc.DeleteMemory(context.Background(), added.ID); err != nil {
+		t.Fatalf("DeleteMemory() error = %v", err)
+	}
+	afterDel, err := svc.SearchMemories(context.Background(), "alice", "", 5)
+	if err != nil || len(afterDel) != 0 {
+		t.Fatalf("expected 0 memories after delete, got %+v (err=%v)", afterDel, err)
+	}
+
+	if _, err := svc.SearchMemories(context.Background(), "bad:user", "", 5); !errors.Is(err, memory.ErrInvalidUserID) {
+		t.Fatalf("expected ErrInvalidUserID, got %v", err)
+	}
+	if err := svc.DeleteMemory(context.Background(), "bad:mem"); !errors.Is(err, memory.ErrInvalidMemoryID) {
+		t.Fatalf("expected ErrInvalidMemoryID, got %v", err)
+	}
+
+	if _, err := svc.Ask(context.Background(), "alice", "", "I build Go services", 5); err != nil {
+		t.Fatalf("Ask() error = %v", err)
+	}
+	closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := svc.Close(closeCtx); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	memStore.mu.Lock()
+	bgStored := len(memStore.records)
+	memStore.mu.Unlock()
+	if bgStored != 1 {
+		t.Fatalf("expected Close() to drain background extraction and persist 1 record, got %d", bgStored)
+	}
+}
+
 func TestServiceIngest_InvalidatesSemanticCache(t *testing.T) {
 	ch := &mockChunker{
 		chunks: []chunking.Chunk{
@@ -511,10 +883,11 @@ func TestServiceIngest_InvalidatesSemanticCache(t *testing.T) {
 	metrics := &mockMetrics{}
 	calc := cache.NewCostCalculator(0.15, 0.60, 0.0005)
 
-	svc, err := New(ch, emb, store, gen, semCache, metrics, calc, nil, 5, 10, 0.75, 0.15, 10)
+	svc, err := New(ch, emb, store, gen, semCache, metrics, calc, nil, 5, 10, 0.75, 0.15, 10, MemoryOptions{})
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
+	defer svc.Close(context.Background())
 
 	_, err = svc.Ingest(context.Background(), docs.Document{
 		DocumentUid: "u1",

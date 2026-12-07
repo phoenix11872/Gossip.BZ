@@ -32,6 +32,13 @@ type Config struct {
 	LLMInputCostPer1M        float64
 	LLMOutputCostPer1M       float64
 	FallbackLLMCostUSD       float64
+	MemoryEnabled            bool
+	MemoryServerURL          string
+	MemoryNamespace          string
+	MemorySearchLimit        int
+	MemoryDistanceThreshold  float32
+	MemoryHTTPTimeout        time.Duration
+	MemoryExtractTimeout     time.Duration
 }
 
 func Load() Config {
@@ -60,6 +67,13 @@ func Load() Config {
 		LLMInputCostPer1M:        GetEnvFloat64("LLM_INPUT_COST_PER_1M", 0.15),
 		LLMOutputCostPer1M:       GetEnvFloat64("LLM_OUTPUT_COST_PER_1M", 0.60),
 		FallbackLLMCostUSD:       GetEnvFloat64("FALLBACK_LLM_COST_USD", 0.0005),
+		MemoryEnabled:            GetEnvBool("MEMORY_ENABLED", true),
+		MemoryServerURL:          GetEnv("MEMORY_SERVER_URL", "http://localhost:8000"),
+		MemoryNamespace:          GetEnv("MEMORY_NAMESPACE", "gossipz"),
+		MemorySearchLimit:        GetEnvInt("MEMORY_SEARCH_LIMIT", 5),
+		MemoryDistanceThreshold:  GetEnvFloat32("MEMORY_DISTANCE_THRESHOLD", 0.45),
+		MemoryHTTPTimeout:        GetEnvDuration("MEMORY_HTTP_TIMEOUT", 5*time.Second),
+		MemoryExtractTimeout:     GetEnvDuration("MEMORY_EXTRACT_TIMEOUT", 15*time.Second),
 	}
 }
 
@@ -113,6 +127,18 @@ func GetEnvInt(key string, fallback int) int {
 	}
 	parsed, err := strconv.Atoi(v)
 	if err != nil || parsed <= 0 {
+		return fallback
+	}
+	return parsed
+}
+
+func GetEnvBool(key string, fallback bool) bool {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback
+	}
+	parsed, err := strconv.ParseBool(v)
+	if err != nil {
 		return fallback
 	}
 	return parsed

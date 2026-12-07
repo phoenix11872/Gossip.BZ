@@ -10,6 +10,7 @@ import (
 
 	"Gossipz.BZ/internal/cache"
 	"Gossipz.BZ/internal/llm"
+	"Gossipz.BZ/internal/memory"
 	"Gossipz.BZ/internal/session"
 	"Gossipz.BZ/internal/vectorstore"
 
@@ -17,20 +18,29 @@ import (
 )
 
 type AskResult struct {
+	UserID            string            `json:"userId,omitempty"`
 	SessionID         string            `json:"sessionId,omitempty"`
 	Answer            string            `json:"answer"`
 	RewrittenQuestion string            `json:"rewrittenQuestion,omitempty"`
 	Sources           []vectorstore.HIT `json:"sources"`
+	MemoriesUsed      []memory.Record   `json:"memoriesUsed,omitempty"`
 	Cached            bool              `json:"cached"`
 	CacheDistance     *float32          `json:"cacheDistance,omitempty"`
 	MatchedQuestion   string            `json:"matchedQuestion,omitempty"`
 	LatencyMs         float64           `json:"latencyMs"`
 }
 
-func (s *Service) Ask(ctx context.Context, sessionID, question string, topK int) (AskResult, error) {
+func (s *Service) Ask(ctx context.Context, userID, sessionID, question string, topK int) (AskResult, error) {
 	question = strings.TrimSpace(question)
 	if question == "" {
 		return AskResult{}, fmt.Errorf("question is required")
+	}
+
+	userID = strings.TrimSpace(userID)
+	if userID != "" {
+		if err := memory.ValidateUserID(userID); err != nil {
+			return AskResult{}, err
+		}
 	}
 
 	k := topK
@@ -72,12 +82,14 @@ func (s *Service) Ask(ctx context.Context, sessionID, question string, topK int)
 		}
 	}
 
+	recalledMemories := s.recallMemories(ctx, userID, effectiveQuestion)
+
 	queryVec, err := s.embedder.EmbedQuery(ctx, effectiveQuestion)
 	if err != nil {
 		return AskResult{}, fmt.Errorf("embed question: %w", err)
 	}
 
-	if s.cache != nil {
+	if s.cache != nil && len(recalledMemories) == 0 {
 		match, err := s.cache.Lookup(ctx, queryVec, s.cacheThreshold)
 		if err != nil {
 			log.Printf("semantic cache lookup failed (falling back to RAG): %v", err)
@@ -93,8 +105,10 @@ func (s *Service) Ask(ctx context.Context, sessionID, question string, topK int)
 				}
 			}
 			s.appendSessionTurn(ctx, sessionID, question, match.Answer)
+			s.scheduleMemoryExtraction(userID, sessionID, question, match.Answer)
 			dist := match.Distance
 			return AskResult{
+				UserID:            userID,
 				SessionID:         sessionID,
 				Answer:            match.Answer,
 				RewrittenQuestion: rewrittenQuestion,
@@ -114,17 +128,20 @@ func (s *Service) Ask(ctx context.Context, sessionID, question string, topK int)
 
 	relevant := filterHits(hits, s.maxDistance)
 	if len(relevant) == 0 {
+		s.scheduleMemoryExtraction(userID, sessionID, question, "")
 		return AskResult{
+			UserID:            userID,
 			SessionID:         sessionID,
 			Answer:            "I couldn't find relevant information in the uploaded documents to answer your question.",
 			RewrittenQuestion: rewrittenQuestion,
 			Sources:           []vectorstore.HIT{},
+			MemoriesUsed:      recalledMemories,
 			Cached:            false,
 			LatencyMs:         roundLatencyMs(time.Since(start)),
 		}, nil
 	}
 
-	userPrompt := llm.BuildRAGUserPrompt(question, relevant)
+	userPrompt := llm.BuildRAGUserPrompt(question, relevant, toPromptMemories(recalledMemories))
 	gen, err := s.generator.GenerateWithHistory(ctx, llm.RAGSystemPrompt, chatHistory, userPrompt)
 	if err != nil {
 		return AskResult{}, fmt.Errorf("generate answer: %w", err)
@@ -132,7 +149,7 @@ func (s *Service) Ask(ctx context.Context, sessionID, question string, topK int)
 
 	llmCostMicros := s.costCalc.CalculateMicros(gen.PromptTokens, gen.CompletionTokens)
 
-	if s.cache != nil {
+	if s.cache != nil && len(recalledMemories) == 0 {
 		if err := s.cache.Put(ctx, cache.Entry{
 			Question:         effectiveQuestion,
 			Answer:           gen.Answer,
@@ -154,15 +171,91 @@ func (s *Service) Ask(ctx context.Context, sessionID, question string, topK int)
 	}
 
 	s.appendSessionTurn(ctx, sessionID, question, gen.Answer)
+	s.scheduleMemoryExtraction(userID, sessionID, question, gen.Answer)
 
 	return AskResult{
+		UserID:            userID,
 		SessionID:         sessionID,
 		Answer:            gen.Answer,
 		RewrittenQuestion: rewrittenQuestion,
 		Sources:           relevant,
+		MemoriesUsed:      recalledMemories,
 		Cached:            false,
 		LatencyMs:         roundLatencyMs(elapsed),
 	}, nil
+}
+
+func (s *Service) recallMemories(ctx context.Context, userID, query string) []memory.Record {
+	if s.memories == nil || userID == "" {
+		return nil
+	}
+	params := memory.SearchParams{
+		Query:  query,
+		UserID: userID,
+		Limit:  s.memorySearchLimit,
+	}
+	if s.memoryDistanceThreshold > 0 {
+		t := s.memoryDistanceThreshold
+		params.DistanceThreshold = &t
+	}
+	recalled, err := s.memories.Search(ctx, params)
+	if err != nil {
+		log.Printf("search long-term memories failed for user %s (continuing without memories): %v", userID, err)
+		return nil
+	}
+	return recalled
+}
+
+func (s *Service) scheduleMemoryExtraction(userID, sessionID, question, answer string) {
+	if s.memories == nil || s.memoryExtractor == nil || userID == "" {
+		return
+	}
+
+	s.bgMu.RLock()
+	if s.closed {
+		s.bgMu.RUnlock()
+		return
+	}
+	select {
+	case s.extractSem <- struct{}{}:
+		s.extractWG.Add(1)
+	default:
+		s.bgMu.RUnlock()
+		log.Printf("long-term memory extraction skipped for user %s: concurrency limit reached", userID)
+		return
+	}
+	s.bgMu.RUnlock()
+
+	go func() {
+		defer func() {
+			<-s.extractSem
+			s.extractWG.Done()
+		}()
+		s.extractAndStoreMemories(userID, sessionID, question, answer)
+	}()
+}
+
+func (s *Service) extractAndStoreMemories(userID, sessionID, question, answer string) {
+	extractCtx, cancel := context.WithTimeout(s.bgCtx, s.memoryExtractTimeout)
+	defer cancel()
+
+	records, err := s.memoryExtractor.Extract(extractCtx, question, answer)
+	if err != nil {
+		log.Printf("extract long-term memories failed for user %s: %v", userID, err)
+		return
+	}
+	if len(records) == 0 {
+		return
+	}
+
+	for i := range records {
+		records[i].UserID = userID
+		records[i].SessionID = sessionID
+	}
+
+	if err := s.memories.Store(extractCtx, records); err != nil {
+		log.Printf("store long-term memories failed for user %s: %v", userID, err)
+	}
 }
 
 func (s *Service) rewriteQuestion(ctx context.Context, question string, history []llm.ChatMessage) string {
@@ -200,6 +293,21 @@ func toChatMessages(history []session.Message) []llm.ChatMessage {
 		})
 	}
 	return msgs
+}
+
+func toPromptMemories(records []memory.Record) []llm.MemoryContext {
+	if len(records) == 0 {
+		return nil
+	}
+	out := make([]llm.MemoryContext, 0, len(records))
+	for _, r := range records {
+		out = append(out, llm.MemoryContext{
+			Text:       r.Text,
+			MemoryType: r.MemoryType,
+			Topics:     r.Topics,
+		})
+	}
+	return out
 }
 
 func roundLatencyMs(d time.Duration) float64 {

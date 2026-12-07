@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"Gossipz.BZ/internal/config"
 	internalEmbeddings "Gossipz.BZ/internal/embeddings"
 	"Gossipz.BZ/internal/llm"
+	"Gossipz.BZ/internal/memory"
 	"Gossipz.BZ/internal/session"
 	"Gossipz.BZ/internal/vectorstore"
 	"Gossipz.BZ/router"
@@ -22,8 +24,10 @@ import (
 )
 
 type App struct {
-	Server *http.Server
-	rdb    *redis.Client
+	Server       *http.Server
+	rdb          *redis.Client
+	memoryClient memory.Store
+	svc          *ingest_service.Service
 }
 
 func New(ctx context.Context, cfg config.Config) (*App, error) {
@@ -32,10 +36,20 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 		return nil, err
 	}
 
-	// Ensure Redis is closed if any later init step fails.
+	var memClient memory.Store
+	var svc *ingest_service.Service
+
 	ok := false
 	defer func() {
 		if !ok {
+			if svc != nil {
+				drainCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = svc.Close(drainCtx)
+				cancel()
+			}
+			if memClient != nil {
+				_ = memClient.Close()
+			}
 			_ = rdb.Close()
 		}
 	}()
@@ -75,6 +89,36 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 		return nil, fmt.Errorf("create session store: %w", err)
 	}
 
+	var memOpts ingest_service.MemoryOptions
+	if cfg.MemoryEnabled {
+		client, err := memory.NewAgentMemoryClient(cfg.MemoryServerURL, cfg.MemoryNamespace, cfg.MemoryHTTPTimeout)
+		if err != nil {
+			return nil, fmt.Errorf("create memory client: %w", err)
+		}
+		memClient = client
+
+		extractor, err := memory.NewLLMExtractor(generator)
+		if err != nil {
+			return nil, fmt.Errorf("create memory extractor: %w", err)
+		}
+
+		healthCtx, cancelHealth := context.WithTimeout(ctx, 3*time.Second)
+		if err := client.Health(healthCtx); err != nil {
+			log.Printf("warning: agent memory server at %s not reachable yet (will degrade gracefully): %v", cfg.MemoryServerURL, err)
+		} else {
+			log.Printf("connected to agent memory server at %s", cfg.MemoryServerURL)
+		}
+		cancelHealth()
+
+		memOpts = ingest_service.MemoryOptions{
+			Store:             memClient,
+			Extractor:         extractor,
+			SearchLimit:       cfg.MemorySearchLimit,
+			DistanceThreshold: cfg.MemoryDistanceThreshold,
+			ExtractTimeout:    cfg.MemoryExtractTimeout,
+		}
+	}
+
 	indexCtx, cancelIndex := context.WithTimeout(ctx, 10*time.Second)
 	defer cancelIndex()
 	if err := store.EnsureIndex(indexCtx); err != nil {
@@ -86,7 +130,7 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 
 	costCalc := cache.NewCostCalculator(cfg.LLMInputCostPer1M, cfg.LLMOutputCostPer1M, cfg.FallbackLLMCostUSD)
 
-	svc, err := ingest_service.New(
+	svc, err = ingest_service.New(
 		chunking.NewMarkDownSplitter(cfg.ChunkSize, cfg.ChunkOverlap),
 		embedder,
 		store,
@@ -100,16 +144,16 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 		cfg.MaxDistance,
 		cfg.CacheSimilarityThreshold,
 		cfg.SessionHistoryLimit,
+		memOpts,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create service: %w", err)
 	}
-	
+
 	handler, err := router.ServerRoutes(svc)
 	if err != nil {
 		return nil, fmt.Errorf("build routes: %w", err)
 	}
-	
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,
@@ -120,15 +164,36 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 	}
 
 	ok = true
-	return &App{Server: srv, rdb: rdb}, nil
+	return &App{
+		Server:       srv,
+		rdb:          rdb,
+		memoryClient: memClient,
+		svc:          svc,
+	}, nil
 }
 
 func (a *App) Close() error {
-	if a.rdb != nil {
-		return a.rdb.Close()
+	var errs []error
+	if a.svc != nil {
+		drainCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := a.svc.Close(drainCtx); err != nil {
+			errs = append(errs, fmt.Errorf("drain service background tasks: %w", err))
+		}
+		cancel()
 	}
-	return nil
+	if a.memoryClient != nil {
+		if err := a.memoryClient.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close memory client: %w", err))
+		}
+	}
+	if a.rdb != nil {
+		if err := a.rdb.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close redis client: %w", err))
+		}
+	}
+	return errors.Join(errs...)
 }
+
 func newGenAIClient(ctx context.Context, cfg config.Config) (*genai.Client, error) {
 	client, err := genai.NewClient(ctx, &genai.ClientConfig{
 		APIKey:  cfg.GeminiAPIKey,
@@ -150,6 +215,7 @@ func newEmbedder(client *genai.Client, cfg config.Config) (*internalEmbeddings.G
 	}
 	return embedder, nil
 }
+
 func connectRedis(ctx context.Context, addr, password string) (*redis.Client, error) {
 	rdb := redis.NewClient(&redis.Options{
 		Addr:     addr,
@@ -167,4 +233,3 @@ func connectRedis(ctx context.Context, addr, password string) (*redis.Client, er
 	log.Printf("connected to redis at %s", addr)
 	return rdb, nil
 }
-

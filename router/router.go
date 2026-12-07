@@ -21,6 +21,9 @@ func ServerRoutes(ingest *ingest_service.Service) (http.Handler, error) {
 	mux.HandleFunc("POST /api/v1/ask", h.AskQuestion)
 	mux.HandleFunc("GET /api/v1/sessions/{id}", h.GetSession)
 	mux.HandleFunc("DELETE /api/v1/sessions/{id}", h.DeleteSession)
+	mux.HandleFunc("GET /api/v1/users/{userId}/memories", h.GetUserMemories)
+	mux.HandleFunc("POST /api/v1/users/{userId}/memories", h.CreateUserMemory)
+	mux.HandleFunc("DELETE /api/v1/memories/{id}", h.DeleteMemory)
 	mux.HandleFunc("GET /metrics", h.GetMetrics)
 	// mux.HandleFunc("GET /api/v1/search", h.SearchDocuments)
 
