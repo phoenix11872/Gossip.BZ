@@ -23,9 +23,16 @@ type Message struct {
 	Timestamp time.Time `json:"timestamp"`
 }
 
+type SessionState struct {
+	Summary  string    `json:"summary,omitempty"`
+	Messages []Message `json:"messages"`
+}
+
 type Store interface {
 	GetHistory(ctx context.Context, sessionID string, limit int) ([]Message, error)
+	GetState(ctx context.Context, sessionID string, limit int) (SessionState, error)
 	Append(ctx context.Context, sessionID string, msgs ...Message) error
+	Compact(ctx context.Context, sessionID string, summary string, keepRecent int) error
 	Delete(ctx context.Context, sessionID string) error
 }
 

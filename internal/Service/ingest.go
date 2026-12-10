@@ -17,7 +17,6 @@ type IngestResult struct {
 	Chunker     string `json:"chunker"`
 }
 
-
 func (s *Service) IngestReader(ctx context.Context, r io.Reader, maxBytes int64, fileName string) (IngestResult, error) {
 	doc, err := docs.FromReader(r, maxBytes, fileName)
 	if err != nil {
@@ -49,11 +48,12 @@ func (s *Service) Ingest(ctx context.Context, doc docs.Document) (IngestResult, 
 	records := make([]vectorstore.ChunkVector, len(chunks))
 	for i, chunk := range chunks {
 		records[i] = vectorstore.ChunkVector{
-			DocumentUid: chunk.DocumentUid,
-			FileName:    chunk.FileName,
-			Text:        chunk.Text,
-			Index:       chunk.Index,
-			Vector:      vectors[i],
+			DocumentUid:    chunk.DocumentUid,
+			FileName:       chunk.FileName,
+			SectionHeading: chunk.SectionHeading,
+			Text:           chunk.Text,
+			Index:          chunk.Index,
+			Vector:         vectors[i],
 		}
 	}
 
@@ -61,9 +61,15 @@ func (s *Service) Ingest(ctx context.Context, doc docs.Document) (IngestResult, 
 		return IngestResult{}, fmt.Errorf("store %q: %w", doc.FileName, err)
 	}
 
-	if s.cache != nil {
-		if err := s.cache.Invalidate(ctx); err != nil {
+	if s.cache != nil && s.cacheBreaker.Allow() {
+		invCtx, cancel := withSubTimeout(ctx, s.nonCriticalTimeout)
+		err := s.cache.Invalidate(invCtx)
+		cancel()
+		if err != nil {
+			s.cacheBreaker.RecordFailure(err)
 			log.Printf("invalidate semantic cache after ingest of %q: %v", doc.FileName, err)
+		} else {
+			s.cacheBreaker.RecordSuccess()
 		}
 	}
 

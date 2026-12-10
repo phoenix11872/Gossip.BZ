@@ -1,84 +1,85 @@
 ## 0. Start Redis Stack + Redis Agent Memory Server
 ```bash
-# Set GEMINI_API_KEY in .env (copy from .env.example)
 docker compose up -d
-# Verify Agent Memory Server health
 curl http://localhost:8000/v1/health
 ```
 
-## 1. Upload a markdown document
+## 1. Check service health (essential vs. non-critical components + circuit breakers)
+```bash
+curl http://localhost:8080/health
+```
+
+## 2. Upload markdown documents (extracts hierarchical section headings automatically)
 ```bash
 curl -X POST http://localhost:8080/api/v1/documents \
   -F "file=@testing/sample.md"
 ```
 
-## 2. Session 1 — Share user context + ask a question (triggers async long-term memory extraction)
+## 3. Hybrid Search — Explicit document & section metadata filter
 ```bash
 curl -X POST http://localhost:8080/api/v1/ask \
   -H "Content-Type: application/json" \
   -d '{
-    "userId": "alice",
-    "sessionId": "session-1",
-    "question": "I am working on the payments microservice in Go. What is the authentication flow?",
-    "topK": 5
+    "question": "How do we prevent thundering herd failures?",
+    "topK": 5,
+    "filters": {
+      "fileName": "sample.md",
+      "section": "Handling Cache Stampedes"
+    }
   }'
 ```
 
-## 3. Session 1 follow-up (triggers contextual query rewriting + multi-turn session history)
+## 4. Hybrid Search — Automatic natural-language filter detection
 ```bash
 curl -X POST http://localhost:8080/api/v1/ask \
   -H "Content-Type: application/json" \
   -d '{
-    "userId": "alice",
-    "sessionId": "session-1",
-    "question": "How do I refresh the token?",
+    "question": "How does vector indexing work in sample.md?",
     "topK": 5
   }'
 ```
+Notice `appliedFilters` in the response showing `fileName: "sample.md"` and `source: "auto_query"`.
 
-## 4. End Session 1, then start a brand-new Session 2 (recalls long-term memory across sessions!)
+## 5. Hybrid Search — Memory-driven automatic section prioritization
 ```bash
-curl -X DELETE http://localhost:8080/api/v1/sessions/session-1
-
-curl -X POST http://localhost:8080/api/v1/ask \
-  -H "Content-Type: application/json" \
-  -d '{
-    "userId": "alice",
-    "sessionId": "session-2",
-    "question": "Show me an example of verifying tokens in my service.",
-    "topK": 5
-  }'
-```
-Notice `memoriesUsed` in the JSON response and that the answer tailors examples toward Go and the payments microservice even though `session-2` has zero prior messages.
-
-## 5. Inspect, manually add, or delete a user's long-term memories
-```bash
-# Search or list long-term memories for alice
-curl "http://localhost:8080/api/v1/users/alice/memories?q=payments&limit=5"
-
-# Manually store a long-term memory
 curl -X POST http://localhost:8080/api/v1/users/alice/memories \
   -H "Content-Type: application/json" \
   -d '{
-    "text": "User prefers concise code snippets with error handling",
+    "text": "User is working on cache eviction and stampede mitigation",
     "memoryType": "semantic",
-    "topics": ["preferences", "go"]
+    "topics": ["eviction", "stampedes"]
   }'
 
-# Delete a specific long-term memory by ID
-curl -X DELETE http://localhost:8080/api/v1/memories/<memory-id>
-```
-
-## 6. Ask a generic (non-personalized) semantically similar question (semantic cache hit -> skips LLM)
-```bash
 curl -X POST http://localhost:8080/api/v1/ask \
   -H "Content-Type: application/json" \
-  -d '{"question": "Can you summarize the authentication flow?", "topK": 5}'
+  -d '{
+    "userId": "alice",
+    "sessionId": "session-hybrid",
+    "question": "What strategies should I consider?",
+    "topK": 5
+  }'
 ```
+Notice `appliedFilters.memoryBoostTopics` prioritizing chunks from eviction/stampede sections without explicit filters.
 
-## 7. Inspect conversation history for a session
+## 6. Conversation Summarization (inspect rolling summary + recent messages)
 ```bash
-curl http://localhost:8080/api/v1/sessions/session-2
+# Lower SESSION_SUMMARY_TOKEN_THRESHOLD (e.g. 200) in .env to observe compaction after a few turns
+curl http://localhost:8080/api/v1/sessions/session-hybrid
+```
+Returns `{ "sessionId": "...", "summary": "...", "messages": [...], "count": ... }`.
+
+## 7. Graceful Degradation Demo
+```bash
+# Stop the non-critical agent memory server while keeping Redis + app running
+docker compose stop agent-memory-server
+
+# Requests still succeed via essential vector search + LLM; response reports degraded components
+curl -X POST http://localhost:8080/api/v1/ask \
+  -H "Content-Type: application/json" \
+  -d '{"userId": "alice", "question": "What eviction policies are mentioned?", "topK": 5}'
+
+# Health endpoint reports 200 OK with status="degraded" and memory circuit breaker state
+curl http://localhost:8080/health
 ```
 
 ## 8. Check persistent semantic cache metrics

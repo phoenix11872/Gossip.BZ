@@ -14,19 +14,34 @@ type MemoryContext struct {
 }
 
 const RAGSystemPrompt = `You are a helpful question-answering assistant.
-Use the conversation history only to understand what the user is referring to in follow-up questions.
+Use the conversation summary and recent conversation history only to understand what the user is referring to in follow-up questions.
 Answer the user's question using ONLY the provided document context snippets for factual claims.
 Cite your sources inline using the format [fileName].
 When Long-Term User Memory is provided, use it to personalize your answer, explanations, and code examples to match the user's background, stack, project, and preferences (for example, preferring Go or Python examples if the user works in that language), without contradicting or inventing facts beyond the provided document context.
 If the document context does not contain enough information to answer the question, clearly say so instead of guessing.`
 
-const RewriteSystemPrompt = `You rewrite follow-up questions into self-contained standalone search queries using the conversation history.
+const RewriteSystemPrompt = `You rewrite follow-up questions into self-contained standalone search queries using the conversation summary and recent conversation history.
 Rules:
-- Resolve pronouns and implicit references (e.g. "it", "that", "the token") using the conversation history.
+- Resolve pronouns and implicit references (e.g. "it", "that", "the token") using the conversation context.
+- Preserve any document or section names explicitly mentioned by the user.
 - Do NOT answer the question.
 - Keep the rewritten query concise and faithful to the user's intent.
 - If the question is already self-contained, return it unchanged.
 - Output ONLY the rewritten question with no quotes or preamble.`
+
+const SummarizeSystemPrompt = `You maintain a concise, factual rolling summary of a technical Q&A conversation.
+Rules:
+- Merge the previous summary (if provided) with the older conversation turns into a single compact summary.
+- Preserve concrete technical entities, endpoints, file names, user goals, constraints, and resolved decisions.
+- Omit pleasantries, filler, and redundant repetitions.
+- Keep the summary under 180 words and write in plain prose or concise bullet points.`
+
+const FilterExtractSystemPrompt = `You extract optional document and section search filters from a user's question.
+Rules:
+- Only set "fileName" if the user explicitly refers to a specific document (choose an exact match from the Available Documents list when possible).
+- Only set "section" if the user explicitly asks about a specific section or topic heading inside a document.
+- If no specific document or section scope is requested, leave the corresponding field empty.
+- Output ONLY valid JSON with no markdown prose: {"fileName":"","section":""}`
 
 const MemoryExtractSystemPrompt = `You extract durable, long-term user memories from a single conversation turn.
 Extract ONLY persistent user-specific context worth remembering in future sessions:
@@ -44,8 +59,14 @@ Output ONLY a valid JSON array (no markdown prose or explanation). Each element 
 Use "semantic" for stable preferences, stack, or project facts, and "episodic" for time-bound events or decisions.
 If there is nothing durable to store, return exactly: []`
 
-func BuildRAGUserPrompt(question string, hits []vectorstore.HIT, memories []MemoryContext) string {
+func BuildRAGUserPrompt(question string, hits []vectorstore.HIT, memories []MemoryContext, conversationSummary string) string {
 	var b strings.Builder
+	if summary := strings.TrimSpace(conversationSummary); summary != "" {
+		b.WriteString("Conversation Summary (earlier turns):\n")
+		b.WriteString(summary)
+		b.WriteString("\n\n")
+	}
+
 	if len(memories) > 0 {
 		b.WriteString("Long-Term User Memory:\n")
 		for _, m := range memories {
@@ -65,15 +86,24 @@ func BuildRAGUserPrompt(question string, hits []vectorstore.HIT, memories []Memo
 
 	b.WriteString("Context:\n")
 	for _, h := range hits {
-		fmt.Fprintf(&b, "---\nSource: %s\n%s\n", h.FileName, h.Text)
+		if sec := strings.TrimSpace(h.SectionHeading); sec != "" {
+			fmt.Fprintf(&b, "---\nSource: %s | Section: %s\n%s\n", h.FileName, sec, h.Text)
+		} else {
+			fmt.Fprintf(&b, "---\nSource: %s\n%s\n", h.FileName, h.Text)
+		}
 	}
 	b.WriteString("---\n\nQuestion:\n")
 	b.WriteString(question)
 	return b.String()
 }
 
-func BuildRewriteUserPrompt(question string, history []ChatMessage) string {
+func BuildRewriteUserPrompt(question string, conversationSummary string, history []ChatMessage) string {
 	var b strings.Builder
+	if summary := strings.TrimSpace(conversationSummary); summary != "" {
+		b.WriteString("Earlier Conversation Summary:\n")
+		b.WriteString(summary)
+		b.WriteString("\n\n")
+	}
 	b.WriteString("Conversation History:\n")
 	for _, msg := range history {
 		role := "User"
@@ -85,6 +115,42 @@ func BuildRewriteUserPrompt(question string, history []ChatMessage) string {
 	b.WriteString("\nFollow-up Question:\n")
 	b.WriteString(question)
 	b.WriteString("\n\nStandalone Question:")
+	return b.String()
+}
+
+func BuildSummarizePrompt(existingSummary string, olderMessages []ChatMessage) string {
+	var b strings.Builder
+	if summary := strings.TrimSpace(existingSummary); summary != "" {
+		b.WriteString("Existing Summary:\n")
+		b.WriteString(summary)
+		b.WriteString("\n\n")
+	}
+	b.WriteString("Messages to Fold Into Summary:\n")
+	for _, msg := range olderMessages {
+		role := "User"
+		if strings.EqualFold(msg.Role, "assistant") || strings.EqualFold(msg.Role, "model") {
+			role = "Assistant"
+		}
+		fmt.Fprintf(&b, "%s: %s\n", role, msg.Content)
+	}
+	b.WriteString("\nUpdated Rolling Summary:")
+	return b.String()
+}
+
+func BuildFilterExtractPrompt(question string, availableFiles []string) string {
+	var b strings.Builder
+	if len(availableFiles) > 0 {
+		b.WriteString("Available Documents:\n")
+		for _, f := range availableFiles {
+			b.WriteString("- ")
+			b.WriteString(f)
+			b.WriteString("\n")
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString("Question:\n")
+	b.WriteString(strings.TrimSpace(question))
+	b.WriteString("\n\nFilter JSON:")
 	return b.String()
 }
 

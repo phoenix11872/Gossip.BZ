@@ -2,6 +2,7 @@ package redisutil
 
 import (
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -43,5 +44,30 @@ func TestValidateIdentifier(t *testing.T) {
 				t.Fatalf("unexpected error for %q: %v", tc.id, err)
 			}
 		})
+	}
+}
+
+func TestEscapeTagValue(t *testing.T) {
+	got := EscapeTagValue("api-reference.md")
+	want := `api\-reference\.md`
+	if got != want {
+		t.Fatalf("EscapeTagValue() = %q, want %q", got, want)
+	}
+	if EscapeTagValue("  doc:1/2  ") != `doc\:1\/2` {
+		t.Fatalf("unexpected escaped tag value: %q", EscapeTagValue("  doc:1/2  "))
+	}
+	if EscapeTagValue("   ") != "" {
+		t.Fatalf("expected empty string for whitespace")
+	}
+}
+
+func TestTokenizeTextTermsAndNormalizeFileNameText(t *testing.T) {
+	terms := TokenizeTextTerms("API-Reference_v2.md (Auth)!")
+	want := []string{"api", "reference", "v2", "md", "auth"}
+	if !reflect.DeepEqual(terms, want) {
+		t.Fatalf("TokenizeTextTerms() = %v, want %v", terms, want)
+	}
+	if got := NormalizeFileNameText("api-reference.md"); got != "api reference md" {
+		t.Fatalf("NormalizeFileNameText() = %q, want %q", got, "api reference md")
 	}
 }

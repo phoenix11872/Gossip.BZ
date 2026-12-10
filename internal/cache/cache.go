@@ -12,6 +12,7 @@ type Entry struct {
 	Answer           string
 	Sources          []vectorstore.HIT
 	Vector           []float32
+	FilterKey        string
 	PromptTokens     int64
 	CompletionTokens int64
 	LLMCostMicros    int64
@@ -24,9 +25,10 @@ type Match struct {
 
 type SemanticCache interface {
 	EnsureIndex(ctx context.Context) error
-	Lookup(ctx context.Context, queryVec []float32, maxDistance float32) (*Match, error)
+	Lookup(ctx context.Context, queryVec []float32, maxDistance float32, filterKey string) (*Match, error)
 	Put(ctx context.Context, entry Entry) error
 	Invalidate(ctx context.Context) error
+	Ping(ctx context.Context) error
 }
 
 type MetricsSnapshot struct {

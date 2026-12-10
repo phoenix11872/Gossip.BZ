@@ -74,58 +74,63 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 		return nil, fmt.Errorf("create vector store: %w", err)
 	}
 
-	semanticCache, err := cache.NewRedisSemanticCache(rdb, cfg.EmbeddingDim, cfg.CacheTTL)
-	if err != nil {
-		return nil, fmt.Errorf("create semantic cache: %w", err)
+	indexCtx, cancelIndex := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelIndex()
+	if err := store.EnsureIndex(indexCtx); err != nil {
+		return nil, fmt.Errorf("ensure vector index: %w", err)
 	}
 
-	metricsStore, err := cache.NewRedisMetricsStore(rdb, cfg.CacheSimilarityThreshold)
-	if err != nil {
-		return nil, fmt.Errorf("create cache metrics store: %w", err)
+	var semanticCache cache.SemanticCache
+	if sc, err := cache.NewRedisSemanticCache(rdb, cfg.EmbeddingDim, cfg.CacheTTL); err != nil {
+		log.Printf("warning: semantic cache init failed (continuing without cache): %v", err)
+	} else if err := sc.EnsureIndex(indexCtx); err != nil {
+		log.Printf("warning: semantic cache index setup failed (continuing without cache): %v", err)
+	} else {
+		semanticCache = sc
 	}
 
-	sessionStore, err := session.NewRedisSessionStore(rdb, cfg.SessionTTL, cfg.SessionMaxMessages)
-	if err != nil {
-		return nil, fmt.Errorf("create session store: %w", err)
+	var metricsStore cache.MetricsStore
+	if ms, err := cache.NewRedisMetricsStore(rdb, cfg.CacheSimilarityThreshold); err != nil {
+		log.Printf("warning: metrics store init failed (continuing without metrics): %v", err)
+	} else {
+		metricsStore = ms
+	}
+
+	var sessionStore session.Store
+	if ss, err := session.NewRedisSessionStore(rdb, cfg.SessionTTL, cfg.SessionMaxMessages); err != nil {
+		log.Printf("warning: session store init failed (continuing statelessly): %v", err)
+	} else {
+		sessionStore = ss
 	}
 
 	var memOpts ingest_service.MemoryOptions
 	if cfg.MemoryEnabled {
 		client, err := memory.NewAgentMemoryClient(cfg.MemoryServerURL, cfg.MemoryNamespace, cfg.MemoryHTTPTimeout)
 		if err != nil {
-			return nil, fmt.Errorf("create memory client: %w", err)
-		}
-		memClient = client
-
-		extractor, err := memory.NewLLMExtractor(generator)
-		if err != nil {
-			return nil, fmt.Errorf("create memory extractor: %w", err)
-		}
-
-		healthCtx, cancelHealth := context.WithTimeout(ctx, 3*time.Second)
-		if err := client.Health(healthCtx); err != nil {
-			log.Printf("warning: agent memory server at %s not reachable yet (will degrade gracefully): %v", cfg.MemoryServerURL, err)
+			log.Printf("warning: memory client init failed (continuing without long-term memory): %v", err)
 		} else {
-			log.Printf("connected to agent memory server at %s", cfg.MemoryServerURL)
-		}
-		cancelHealth()
+			memClient = client
+			extractor, extErr := memory.NewLLMExtractor(generator)
+			if extErr != nil {
+				log.Printf("warning: memory extractor init failed (continuing without auto extraction): %v", extErr)
+			}
 
-		memOpts = ingest_service.MemoryOptions{
-			Store:             memClient,
-			Extractor:         extractor,
-			SearchLimit:       cfg.MemorySearchLimit,
-			DistanceThreshold: cfg.MemoryDistanceThreshold,
-			ExtractTimeout:    cfg.MemoryExtractTimeout,
-		}
-	}
+			healthCtx, cancelHealth := context.WithTimeout(ctx, 3*time.Second)
+			if err := client.Health(healthCtx); err != nil {
+				log.Printf("warning: agent memory server at %s not reachable yet (will degrade gracefully): %v", cfg.MemoryServerURL, err)
+			} else {
+				log.Printf("connected to agent memory server at %s", cfg.MemoryServerURL)
+			}
+			cancelHealth()
 
-	indexCtx, cancelIndex := context.WithTimeout(ctx, 10*time.Second)
-	defer cancelIndex()
-	if err := store.EnsureIndex(indexCtx); err != nil {
-		return nil, fmt.Errorf("ensure vector index: %w", err)
-	}
-	if err := semanticCache.EnsureIndex(indexCtx); err != nil {
-		return nil, fmt.Errorf("ensure semantic cache index: %w", err)
+			memOpts = ingest_service.MemoryOptions{
+				Store:             memClient,
+				Extractor:         extractor,
+				SearchLimit:       cfg.MemorySearchLimit,
+				DistanceThreshold: cfg.MemoryDistanceThreshold,
+				ExtractTimeout:    cfg.MemoryExtractTimeout,
+			}
+		}
 	}
 
 	costCalc := cache.NewCostCalculator(cfg.LLMInputCostPer1M, cfg.LLMOutputCostPer1M, cfg.FallbackLLMCostUSD)
@@ -138,13 +143,29 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 		semanticCache,
 		metricsStore,
 		costCalc,
-		sessionStore,
 		cfg.DefaultTopK,
 		cfg.MaxTopK,
 		cfg.MaxDistance,
 		cfg.CacheSimilarityThreshold,
-		cfg.SessionHistoryLimit,
+		ingest_service.SessionOptions{
+			Store:                 sessionStore,
+			HistoryLimit:          cfg.SessionHistoryLimit,
+			SummaryTokenThreshold: cfg.SessionSummaryTokenThreshold,
+			RecentMessages:        cfg.SessionRecentMessages,
+			SummaryTimeout:        cfg.SessionSummaryTimeout,
+		},
 		memOpts,
+		ingest_service.HybridOptions{
+			MemorySectionBoost:   cfg.MemorySectionBoost,
+			FilterExtractTimeout: cfg.FilterExtractTimeout,
+		},
+		ingest_service.ResilienceOptions{
+			NonCriticalTimeout:      cfg.NonCriticalTimeout,
+			RewriteTimeout:          cfg.RewriteTimeout,
+			MemoryRecallTimeout:     cfg.MemoryRecallTimeout,
+			BreakerFailureThreshold: cfg.BreakerFailureThreshold,
+			BreakerCooldown:         cfg.BreakerCooldown,
+		},
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create service: %w", err)
@@ -159,7 +180,7 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 		Addr:              ":" + cfg.Port,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
-		WriteTimeout:      3 * time.Minute, // must exceed the handler's 2m ingest budget
+		WriteTimeout:      3 * time.Minute,
 		IdleTimeout:       60 * time.Second,
 	}
 

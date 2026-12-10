@@ -20,6 +20,7 @@ const (
 	defaultCacheIndexName = "idx:semantic_cache"
 	defaultCacheKeyPrefix = "cache:"
 	defaultVersionKey     = "cache_meta:corpus_version"
+	defaultFilterKey      = "none"
 	defaultCacheTTL       = 24 * time.Hour
 )
 
@@ -78,6 +79,10 @@ func (c *RedisSemanticCache) EnsureIndex(ctx context.Context) error {
 			FieldType: redis.SearchFieldTypeTag,
 		},
 		&redis.FieldSchema{
+			FieldName: "filter_key",
+			FieldType: redis.SearchFieldTypeTag,
+		},
+		&redis.FieldSchema{
 			FieldName: "embedding",
 			FieldType: redis.SearchFieldTypeVector,
 			VectorArgs: &redis.FTVectorArgs{
@@ -106,9 +111,26 @@ func (c *RedisSemanticCache) EnsureIndex(ctx context.Context) error {
 		},
 	).Result()
 	if redisutil.IsIndexExistsErr(err) {
-		return nil
+		return redisutil.EnsureIndexFields(ctx, c.client, c.indexName, []redisutil.IndexFieldSpec{
+			{Name: "filter_key", Type: "TAG"},
+		})
 	}
 	return err
+}
+
+func (c *RedisSemanticCache) Ping(ctx context.Context) error {
+	if _, err := c.client.FTInfo(ctx, c.indexName).Result(); err != nil {
+		return fmt.Errorf("semantic cache index %s unavailable: %w", c.indexName, err)
+	}
+	return nil
+}
+
+func normalizeFilterKey(key string) string {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return defaultFilterKey
+	}
+	return key
 }
 
 func (c *RedisSemanticCache) currentVersion(ctx context.Context) (string, error) {
@@ -122,7 +144,7 @@ func (c *RedisSemanticCache) currentVersion(ctx context.Context) (string, error)
 	return v, nil
 }
 
-func (c *RedisSemanticCache) Lookup(ctx context.Context, queryVec []float32, maxDistance float32) (*Match, error) {
+func (c *RedisSemanticCache) Lookup(ctx context.Context, queryVec []float32, maxDistance float32, filterKey string) (*Match, error) {
 	if len(queryVec) != c.dim {
 		return nil, fmt.Errorf("query vector dimension mismatch: got %d, want %d", len(queryVec), c.dim)
 	}
@@ -132,13 +154,15 @@ func (c *RedisSemanticCache) Lookup(ctx context.Context, queryVec []float32, max
 		return nil, err
 	}
 
-	query := fmt.Sprintf("(@corpus_version:{%s})=>[KNN 1 @embedding $vec AS distance]", version)
+	fk := redisutil.EscapeTagValue(normalizeFilterKey(filterKey))
+	query := fmt.Sprintf("(@corpus_version:{%s} @filter_key:{%s})=>[KNN 1 @embedding $vec AS distance]", version, fk)
 	res, err := c.client.FTSearchWithArgs(ctx, c.indexName, query,
 		&redis.FTSearchOptions{
 			Return: []redis.FTSearchReturn{
 				{FieldName: "question"},
 				{FieldName: "answer"},
 				{FieldName: "sources"},
+				{FieldName: "filter_key"},
 				{FieldName: "prompt_tokens"},
 				{FieldName: "completion_tokens"},
 				{FieldName: "llm_cost_micros"},
@@ -188,6 +212,7 @@ func (c *RedisSemanticCache) Lookup(ctx context.Context, queryVec []float32, max
 			Question:         doc.Fields["question"],
 			Answer:           doc.Fields["answer"],
 			Sources:          sources,
+			FilterKey:        doc.Fields["filter_key"],
 			PromptTokens:     promptTokens,
 			CompletionTokens: completionTokens,
 			LLMCostMicros:    llmCostMicros,
@@ -228,6 +253,7 @@ func (c *RedisSemanticCache) Put(ctx context.Context, entry Entry) error {
 		"answer", entry.Answer,
 		"sources", string(sourcesJSON),
 		"corpus_version", version,
+		"filter_key", normalizeFilterKey(entry.FilterKey),
 		"embedding", redisutil.Float32ToBlob(entry.Vector),
 		"prompt_tokens", entry.PromptTokens,
 		"completion_tokens", entry.CompletionTokens,

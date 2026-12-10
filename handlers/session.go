@@ -12,6 +12,7 @@ import (
 
 type sessionHistoryResponse struct {
 	SessionID string            `json:"sessionId"`
+	Summary   string            `json:"summary,omitempty"`
 	Messages  []session.Message `json:"messages"`
 	Count     int               `json:"count"`
 }
@@ -26,20 +27,21 @@ func (h *AppHandler) GetSession(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 
-	messages, err := h.ingest.GetSessionHistory(ctx, id)
+	state, err := h.ingest.GetSessionState(ctx, id)
 	if err != nil {
-		log.Printf("get session history failed for %s: %v", id, err)
+		log.Printf("get session state failed for %s: %v", id, err)
 		writeError(w, http.StatusInternalServerError, "failed to load session history")
 		return
 	}
-	if messages == nil {
-		messages = []session.Message{}
+	if state.Messages == nil {
+		state.Messages = []session.Message{}
 	}
 
 	writeJson(w, http.StatusOK, sessionHistoryResponse{
 		SessionID: id,
-		Messages:  messages,
-		Count:     len(messages),
+		Summary:   state.Summary,
+		Messages:  state.Messages,
+		Count:     len(state.Messages),
 	})
 }
 

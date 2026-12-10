@@ -65,6 +65,9 @@ func TestNewRedisSessionStore_DefaultsAndValidation(t *testing.T) {
 	if got := store.sessionKey("abc-123"); got != "session:abc-123:messages" {
 		t.Fatalf("unexpected session key: %q", got)
 	}
+	if got := store.summaryKey("abc-123"); got != "session:abc-123:summary" {
+		t.Fatalf("unexpected summary key: %q", got)
+	}
 }
 
 func TestHistoryRangeStart(t *testing.T) {
