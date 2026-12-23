@@ -9,6 +9,9 @@ interface UseSessionResult {
   summary: string;
   messages: SessionMessage[];
   count: number;
+  ttlSeconds: number;
+  remainingTtlSeconds: number;
+  expiresAt: string | null;
   loading: boolean;
   clearing: boolean;
   error: string | null;
@@ -20,6 +23,9 @@ export function useSession(sessionId: string): UseSessionResult {
   const [summary, setSummary] = useState("");
   const [messages, setMessages] = useState<SessionMessage[]>([]);
   const [count, setCount] = useState(0);
+  const [ttlSeconds, setTtlSeconds] = useState(0);
+  const [remainingTtlSeconds, setRemainingTtlSeconds] = useState(0);
+  const [expiresAt, setExpiresAt] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -33,6 +39,8 @@ export function useSession(sessionId: string): UseSessionResult {
       setSummary("");
       setMessages([]);
       setCount(0);
+      setRemainingTtlSeconds(0);
+      setExpiresAt(null);
       return;
     }
 
@@ -49,6 +57,11 @@ export function useSession(sessionId: string): UseSessionResult {
       setSummary(data.summary ?? "");
       setMessages(Array.isArray(data.messages) ? data.messages : []);
       setCount(data.count ?? 0);
+      setTtlSeconds(typeof data.ttlSeconds === "number" ? data.ttlSeconds : 0);
+      setRemainingTtlSeconds(
+        typeof data.remainingTtlSeconds === "number" ? data.remainingTtlSeconds : 0
+      );
+      setExpiresAt(data.expiresAt ?? null);
       setError(null);
     } catch (err) {
       if (isAbortError(err) || controller.signal.aborted) {
@@ -82,6 +95,8 @@ export function useSession(sessionId: string): UseSessionResult {
       setSummary("");
       setMessages([]);
       setCount(0);
+      setRemainingTtlSeconds(0);
+      setExpiresAt(null);
       setError(null);
       return true;
     } catch (err) {
@@ -111,5 +126,17 @@ export function useSession(sessionId: string): UseSessionResult {
     };
   }, [refresh]);
 
-  return { summary, messages, count, loading, clearing, error, refresh, clear };
+  return {
+    summary,
+    messages,
+    count,
+    ttlSeconds,
+    remainingTtlSeconds,
+    expiresAt,
+    loading,
+    clearing,
+    error,
+    refresh,
+    clear,
+  };
 }

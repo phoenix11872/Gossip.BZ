@@ -11,10 +11,13 @@ import (
 )
 
 type sessionHistoryResponse struct {
-	SessionID string            `json:"sessionId"`
-	Summary   string            `json:"summary,omitempty"`
-	Messages  []session.Message `json:"messages"`
-	Count     int               `json:"count"`
+	SessionID           string            `json:"sessionId"`
+	Summary             string            `json:"summary,omitempty"`
+	Messages            []session.Message `json:"messages"`
+	Count               int               `json:"count"`
+	TTLSeconds          int64             `json:"ttlSeconds"`
+	RemainingTTLSeconds int64             `json:"remainingTtlSeconds"`
+	ExpiresAt           *time.Time        `json:"expiresAt,omitempty"`
 }
 
 func (h *AppHandler) GetSession(w http.ResponseWriter, r *http.Request) {
@@ -38,10 +41,13 @@ func (h *AppHandler) GetSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJson(w, http.StatusOK, sessionHistoryResponse{
-		SessionID: id,
-		Summary:   state.Summary,
-		Messages:  state.Messages,
-		Count:     len(state.Messages),
+		SessionID:           id,
+		Summary:             state.Summary,
+		Messages:            state.Messages,
+		Count:               len(state.Messages),
+		TTLSeconds:          state.TTLSeconds,
+		RemainingTTLSeconds: state.RemainingTTLSeconds,
+		ExpiresAt:           state.ExpiresAt,
 	})
 }
 

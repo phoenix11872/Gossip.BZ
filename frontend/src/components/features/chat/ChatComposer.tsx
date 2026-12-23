@@ -45,12 +45,12 @@ export function ChatComposer({
         value={value}
         onChange={(event) => onChange(event.target.value)}
         onKeyDown={handleKeyDown}
-        placeholder="Ask a question about your documents... (Enter to send, Shift+Enter for new line)"
+        placeholder="Ask a question about your documents..."
         className="w-full resize-none bg-transparent text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
       />
       <div className="mt-2 flex items-center justify-between gap-2 border-t border-zinc-800/70 pt-2.5">
         <span className="text-[11px] text-zinc-500">
-          Supports explicit filters, auto NL document detection, and memory boosting
+          Enter to send &middot; Shift+Enter for new line
         </span>
         <div className="flex items-center gap-2">
           {isAsking ? (

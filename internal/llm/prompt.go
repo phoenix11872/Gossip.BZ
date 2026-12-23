@@ -18,7 +18,10 @@ Use the conversation summary and recent conversation history only to understand 
 Answer the user's question using ONLY the provided document context snippets for factual claims.
 Cite your sources inline using the format [fileName].
 When Long-Term User Memory is provided, use it to personalize your answer, explanations, and code examples to match the user's background, stack, project, and preferences (for example, preferring Go or Python examples if the user works in that language), without contradicting or inventing facts beyond the provided document context.
-If the document context does not contain enough information to answer the question, clearly say so instead of guessing.`
+If the document context does not contain enough information to answer the question, clearly say so instead of guessing, and do not cite any sources.
+On the final line of your response, always include a metadata line listing the 1-based context snippet numbers you actually used to answer the question:
+- Use "SOURCES_USED: 1, 3" when you used specific context snippets.
+- Use "SOURCES_USED: NONE" when the provided document context did not contain enough information to answer the question.`
 
 const RewriteSystemPrompt = `You rewrite follow-up questions into self-contained standalone search queries using the conversation summary and recent conversation history.
 Rules:
@@ -85,11 +88,11 @@ func BuildRAGUserPrompt(question string, hits []vectorstore.HIT, memories []Memo
 	}
 
 	b.WriteString("Context:\n")
-	for _, h := range hits {
+	for i, h := range hits {
 		if sec := strings.TrimSpace(h.SectionHeading); sec != "" {
-			fmt.Fprintf(&b, "---\nSource: %s | Section: %s\n%s\n", h.FileName, sec, h.Text)
+			fmt.Fprintf(&b, "---\n[%d] Source: %s | Section: %s\n%s\n", i+1, h.FileName, sec, h.Text)
 		} else {
-			fmt.Fprintf(&b, "---\nSource: %s\n%s\n", h.FileName, h.Text)
+			fmt.Fprintf(&b, "---\n[%d] Source: %s\n%s\n", i+1, h.FileName, h.Text)
 		}
 	}
 	b.WriteString("---\n\nQuestion:\n")

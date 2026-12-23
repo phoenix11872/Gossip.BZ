@@ -36,8 +36,8 @@ services:
       REDIS_URL: redis://redis:6379
       PORT: "8000"
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      GENERATION_MODEL: ${MEMORY_GENERATION_MODEL:-gemini/gemini-2.5-flash}
-      FAST_MODEL: ${MEMORY_FAST_MODEL:-gemini/gemini-2.5-flash}
+      GENERATION_MODEL: ${MEMORY_GENERATION_MODEL:-gemini/gemini-3.5-flash-lite}
+      FAST_MODEL: ${MEMORY_FAST_MODEL:-gemini/gemini-3.5-flash-lite}
       EMBEDDING_MODEL: ${MEMORY_EMBEDDING_MODEL:-gemini/gemini-embedding-001}
       REDISVL_VECTOR_DIMENSIONS: ${MEMORY_VECTOR_DIMENSIONS:-3072}
       LONG_TERM_MEMORY: "True"
@@ -63,8 +63,33 @@ services:
       start_period: 20s
     restart: unless-stopped
 
+  postgres:
+    image: postgres:16-alpine
+    container_name: gossipz-postgres
+    ports:
+      - "5432:5432"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-gossipz}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-gossipz}
+      POSTGRES_DB: ${POSTGRES_DB:-gossipz}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - gossipz-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-gossipz} -d ${POSTGRES_DB:-gossipz}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
 volumes:
   redis_data:
+    driver: local
+  postgres_data:
     driver: local
 
 networks:

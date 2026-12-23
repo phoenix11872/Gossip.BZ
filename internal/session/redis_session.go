@@ -79,6 +79,8 @@ func (s *RedisSessionStore) GetState(ctx context.Context, sessionID string, limi
 	pipe := s.client.Pipeline()
 	summaryCmd := pipe.Get(ctx, s.summaryKey(sessionID))
 	msgsCmd := pipe.LRange(ctx, s.sessionKey(sessionID), s.historyRangeStart(limit), -1)
+	msgTTLCmd := pipe.TTL(ctx, s.sessionKey(sessionID))
+	summaryTTLCmd := pipe.TTL(ctx, s.summaryKey(sessionID))
 	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
 		return SessionState{}, fmt.Errorf("read session state: %w", err)
 	}
@@ -93,6 +95,16 @@ func (s *RedisSessionStore) GetState(ctx context.Context, sessionID string, limi
 		return SessionState{}, fmt.Errorf("read session history: %w", err)
 	}
 
+	msgTTL, err := msgTTLCmd.Result()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return SessionState{}, fmt.Errorf("read session message ttl: %w", err)
+	}
+
+	summaryTTL, err := summaryTTLCmd.Result()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return SessionState{}, fmt.Errorf("read session summary ttl: %w", err)
+	}
+
 	msgs := make([]Message, 0, len(raw))
 	for _, item := range raw {
 		var msg Message
@@ -102,10 +114,32 @@ func (s *RedisSessionStore) GetState(ctx context.Context, sessionID string, limi
 		}
 		msgs = append(msgs, msg)
 	}
-	return SessionState{
-		Summary:  strings.TrimSpace(summary),
-		Messages: msgs,
-	}, nil
+
+	state := SessionState{
+		Summary:    strings.TrimSpace(summary),
+		Messages:   msgs,
+		TTLSeconds: int64(s.ttl.Seconds()),
+	}
+	if remaining := resolveRemainingTTL(msgTTL, summaryTTL); remaining > 0 {
+		remSecs := int64(remaining.Seconds())
+		if remSecs == 0 {
+			remSecs = 1
+		}
+		expiresAt := time.Now().UTC().Add(remaining)
+		state.RemainingTTLSeconds = remSecs
+		state.ExpiresAt = &expiresAt
+	}
+	return state, nil
+}
+
+func resolveRemainingTTL(ttls ...time.Duration) time.Duration {
+	var maxTTL time.Duration
+	for _, d := range ttls {
+		if d > maxTTL {
+			maxTTL = d
+		}
+	}
+	return maxTTL
 }
 
 func (s *RedisSessionStore) Append(ctx context.Context, sessionID string, msgs ...Message) error {

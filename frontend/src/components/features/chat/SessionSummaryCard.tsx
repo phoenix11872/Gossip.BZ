@@ -1,104 +1,141 @@
 "use client";
 
-import { History, Plus, RefreshCw, Sparkles, Trash2 } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Clock, History, Plus, Trash2 } from "lucide-react";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { Card, CardContent, CardHeader } from "@/components/ui/Card";
+import { formatDuration } from "@/lib/format";
 
 interface SessionSummaryCardProps {
   sessionId: string;
   savedSessions: string[];
-  summary: string;
   messageCount: number;
+  ttlSeconds: number;
+  remainingTtlSeconds: number;
+  expiresAt: string | null;
   loading: boolean;
   clearing: boolean;
   onSelectSession: (id: string) => void;
   onCreateSession: () => void;
-  onRefresh: () => void;
   onClearSession: () => void;
+}
+
+function computeRemainingSeconds(
+  expiresAt: string | null,
+  fallbackSeconds: number,
+  nowMs: number,
+  ttlSeconds: number
+): number {
+  if (expiresAt && nowMs > 0) {
+    const targetMs = Date.parse(expiresAt);
+    if (!Number.isNaN(targetMs)) {
+      const remaining = Math.max(0, Math.floor((targetMs - nowMs) / 1000));
+      return ttlSeconds > 0 ? Math.min(ttlSeconds, remaining) : remaining;
+    }
+  }
+  return Math.max(0, fallbackSeconds);
 }
 
 export function SessionSummaryCard({
   sessionId,
   savedSessions,
-  summary,
   messageCount,
+  ttlSeconds,
+  remainingTtlSeconds,
+  expiresAt,
   loading,
   clearing,
   onSelectSession,
   onCreateSession,
-  onRefresh,
   onClearSession,
 }: SessionSummaryCardProps) {
+  const [nowMs, setNowMs] = useState<number>(0);
+
+  useEffect(() => {
+    if (!expiresAt) {
+      return undefined;
+    }
+
+    const initialTimer = window.setTimeout(() => {
+      setNowMs(Date.now());
+    }, 0);
+    const intervalTimer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 30000);
+
+    return () => {
+      window.clearTimeout(initialTimer);
+      window.clearInterval(intervalTimer);
+    };
+  }, [expiresAt]);
+
+  const liveRemaining = computeRemainingSeconds(
+    expiresAt,
+    remainingTtlSeconds,
+    nowMs,
+    ttlSeconds
+  );
+
+  const hasActiveExpiry = liveRemaining > 0;
+  const configuredLabel = ttlSeconds > 0 ? formatDuration(ttlSeconds) : null;
+
   return (
-    <div className="space-y-4">
-      <Card>
-        <CardHeader
-          title="Session Inspector"
-          description="Rolling summarization & verbatim window"
-          action={
-            <div className="flex items-center gap-1">
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={onRefresh}
-                disabled={loading}
-                aria-label="Refresh session"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-              </Button>
-              <Button
-                variant="danger"
-                size="sm"
-                onClick={onClearSession}
-                loading={clearing}
-                title="Clear session messages and summary"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                Clear
-              </Button>
-            </div>
-          }
-        />
-        <CardContent className="space-y-4">
-          <div className="flex items-center justify-between rounded-lg border border-zinc-800/80 bg-zinc-950/70 px-3 py-2">
-            <div>
-              <div className="text-[11px] text-zinc-500">Active Session</div>
-              <div className="font-mono text-xs text-zinc-200">{sessionId}</div>
-            </div>
-            <Badge tone="neutral">{messageCount} msgs</Badge>
-          </div>
-
-          <div className="space-y-1.5">
-            <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-300">
-              <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
-              Rolling Conversation Summary
-            </div>
-            {summary ? (
-              <div className="rounded-lg border border-indigo-500/25 bg-indigo-500/5 p-3 text-xs leading-relaxed text-zinc-200">
-                {summary}
-              </div>
-            ) : (
-              <div className="rounded-lg border border-dashed border-zinc-800 bg-zinc-950/40 p-3 text-xs leading-relaxed text-zinc-500">
-                No rolling summary yet. Older turns compact automatically once
-                conversation tokens exceed the configured threshold.
-              </div>
-            )}
-          </div>
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader
-          title="Recent Sessions"
-          action={
+    <Card>
+      <CardHeader
+        title="Sessions"
+        description={
+          configuredLabel
+            ? `Sessions expire after ${configuredLabel} of inactivity`
+            : "Conversation history"
+        }
+        action={
+          <div className="flex items-center gap-1">
             <Button variant="secondary" size="sm" onClick={onCreateSession}>
               <Plus className="h-3.5 w-3.5" />
               New
             </Button>
-          }
-        />
-        <CardContent className="space-y-1.5 p-3">
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={onClearSession}
+              loading={clearing}
+              disabled={messageCount === 0 && !hasActiveExpiry}
+              title="Clear current session"
+              aria-label="Clear current session"
+            >
+              <Trash2 className="h-3.5 w-3.5 text-zinc-400" />
+            </Button>
+          </div>
+        }
+      />
+      <CardContent className="space-y-3">
+        <div className="rounded-lg border border-indigo-500/25 bg-indigo-500/10 px-3 py-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-indigo-200">
+              <Clock className="h-3.5 w-3.5 text-indigo-400" />
+              Session TTL
+            </span>
+            <Badge tone="accent">
+              {loading && !configuredLabel
+                ? "Checking..."
+                : hasActiveExpiry
+                  ? `Expires in ${formatDuration(liveRemaining)}`
+                  : configuredLabel
+                    ? `${configuredLabel} TTL`
+                    : "Unavailable"}
+            </Badge>
+          </div>
+          <p className="mt-1 text-[11px] text-zinc-400">
+            {hasActiveExpiry && configuredLabel
+              ? `Resets to ${configuredLabel} whenever you send a message.`
+              : configuredLabel
+                ? `Starts counting down (${configuredLabel}) after your first message.`
+                : "Session expiration is managed by the backend."}
+          </p>
+        </div>
+
+        <div className="space-y-1">
           {savedSessions.map((id) => {
             const active = id === sessionId;
             return (
@@ -116,12 +153,12 @@ export function SessionSummaryCard({
                   <History className="h-3.5 w-3.5 shrink-0" />
                   <span className="truncate">{id}</span>
                 </span>
-                {active ? <Badge tone="accent">Active</Badge> : null}
+                {active ? <Badge tone="neutral">{messageCount} msgs</Badge> : null}
               </button>
             );
           })}
-        </CardContent>
-      </Card>
-    </div>
+        </div>
+      </CardContent>
+    </Card>
   );
 }

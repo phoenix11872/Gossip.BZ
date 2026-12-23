@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"Gossipz.BZ/internal/auth"
 	"Gossipz.BZ/internal/memory"
 )
 
@@ -31,6 +32,13 @@ func (h *AppHandler) GetUserMemories(w http.ResponseWriter, r *http.Request) {
 	if err := memory.ValidateUserID(userID); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if user, ok := auth.UserFromContext(r.Context()); ok {
+		if !strings.EqualFold(userID, user.Username) {
+			writeError(w, http.StatusForbidden, "cannot access memories for another user")
+			return
+		}
+		userID = user.Username
 	}
 
 	query := strings.TrimSpace(r.URL.Query().Get("q"))
@@ -72,6 +80,13 @@ func (h *AppHandler) CreateUserMemory(w http.ResponseWriter, r *http.Request) {
 	if err := memory.ValidateUserID(userID); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if user, ok := auth.UserFromContext(r.Context()); ok {
+		if !strings.EqualFold(userID, user.Username) {
+			writeError(w, http.StatusForbidden, "cannot create memories for another user")
+			return
+		}
+		userID = user.Username
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxMemoryBodySize)

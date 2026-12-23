@@ -17,8 +17,8 @@ func TestBuildRAGUserPrompt_WithMemoriesSummaryAndSection(t *testing.T) {
 		if strings.Contains(prompt, "Long-Term User Memory:") || strings.Contains(prompt, "Conversation Summary") {
 			t.Fatalf("expected optional sections omitted, got:\n%s", prompt)
 		}
-		if !strings.Contains(prompt, "Source: auth.md | Section: API Reference > Authentication") {
-			t.Fatalf("expected section heading in context, got:\n%s", prompt)
+		if !strings.Contains(prompt, "[1] Source: auth.md | Section: API Reference > Authentication") {
+			t.Fatalf("expected numbered section heading in context, got:\n%s", prompt)
 		}
 	})
 

@@ -24,8 +24,11 @@ type Message struct {
 }
 
 type SessionState struct {
-	Summary  string    `json:"summary,omitempty"`
-	Messages []Message `json:"messages"`
+	Summary             string     `json:"summary,omitempty"`
+	Messages            []Message  `json:"messages"`
+	TTLSeconds          int64      `json:"ttlSeconds"`
+	RemainingTTLSeconds int64      `json:"remainingTtlSeconds"`
+	ExpiresAt           *time.Time `json:"expiresAt,omitempty"`
 }
 
 type Store interface {

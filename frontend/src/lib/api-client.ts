@@ -1,11 +1,14 @@
 import type {
   AskRequest,
   AskResult,
+  AuthCredentialsRequest,
+  AuthResponse,
   ClearSessionResponse,
   CreateMemoryRequest,
   DeleteMemoryResponse,
   HealthReport,
   IngestResult,
+  LogoutResponse,
   MemoryRecord,
   MetricsSnapshot,
   SessionHistoryResponse,
@@ -13,6 +16,21 @@ import type {
 } from "./types";
 
 const DEFAULT_API_BASE_URL = "http://localhost:8080";
+
+const unauthorizedListeners = new Set<() => void>();
+
+export function onUnauthorized(listener: () => void): () => void {
+  unauthorizedListeners.add(listener);
+  return () => {
+    unauthorizedListeners.delete(listener);
+  };
+}
+
+function notifyUnauthorized(): void {
+  for (const listener of unauthorizedListeners) {
+    listener();
+  }
+}
 
 export class ApiError extends Error {
   readonly status: number;
@@ -45,12 +63,16 @@ async function parseErrorMessage(response: Response): Promise<string> {
 async function requestJson<T>(
   path: string,
   init: RequestInit = {},
-  allowedStatuses: number[] = []
+  options: { allowedStatuses?: number[]; notifyOn401?: boolean } = {}
 ): Promise<T> {
+  const { allowedStatuses = [], notifyOn401 = true } = options;
   const url = `${getApiBaseUrl()}${path}`;
   let response: Response;
   try {
-    response = await fetch(url, init);
+    response = await fetch(url, {
+      credentials: "include",
+      ...init,
+    });
   } catch (error) {
     if (error instanceof DOMException && error.name === "AbortError") {
       throw error;
@@ -59,6 +81,9 @@ async function requestJson<T>(
   }
 
   if (!response.ok && !allowedStatuses.includes(response.status)) {
+    if (response.status === 401 && notifyOn401) {
+      notifyUnauthorized();
+    }
     const message = await parseErrorMessage(response);
     throw new ApiError(response.status, message);
   }
@@ -66,8 +91,66 @@ async function requestJson<T>(
   return (await response.json()) as T;
 }
 
+export function registerUser(
+  payload: AuthCredentialsRequest,
+  signal?: AbortSignal
+): Promise<AuthResponse> {
+  return requestJson<AuthResponse>(
+    "/api/v1/auth/register",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal,
+    },
+    { notifyOn401: false }
+  );
+}
+
+export function loginUser(
+  payload: AuthCredentialsRequest,
+  signal?: AbortSignal
+): Promise<AuthResponse> {
+  return requestJson<AuthResponse>(
+    "/api/v1/auth/login",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal,
+    },
+    { notifyOn401: false }
+  );
+}
+
+export function logoutUser(signal?: AbortSignal): Promise<LogoutResponse> {
+  return requestJson<LogoutResponse>(
+    "/api/v1/auth/logout",
+    {
+      method: "POST",
+      signal,
+    },
+    { notifyOn401: false }
+  );
+}
+
+export function getCurrentUser(signal?: AbortSignal): Promise<AuthResponse> {
+  return requestJson<AuthResponse>(
+    "/api/v1/auth/me",
+    {
+      method: "GET",
+      signal,
+    },
+    { notifyOn401: false }
+  );
+}
+
 export function getHealth(signal?: AbortSignal): Promise<HealthReport> {
-  return requestJson<HealthReport>("/health", { method: "GET", signal }, [503]);
+  return requestJson<HealthReport>(
+    "/health",
+    { method: "GET", signal },
+    { allowedStatuses: [503], notifyOn401: false }
+  );
 }
 
 export function getMetrics(signal?: AbortSignal): Promise<MetricsSnapshot> {

@@ -1,8 +1,10 @@
 import type { Metadata } from "next";
 import { Inter, JetBrains_Mono } from "next/font/google";
 import type { ReactNode } from "react";
+import { AuthProvider } from "@/context/AuthContext";
 import { WorkspaceProvider } from "@/context/WorkspaceContext";
 import { AppShell } from "@/components/layout/AppShell";
+import { AuthGate } from "@/components/features/auth/AuthGate";
 import "./globals.css";
 
 const inter = Inter({
@@ -16,9 +18,9 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Gossip.BZ | Hybrid RAG Console",
+  title: "Gossip.BZ | Document Assistant",
   description:
-    "Modular Next.js interface for Gossip.BZ hybrid vector search, semantic caching, rolling summarization, long-term memory, and circuit-breaker observability.",
+    "Upload your documents and ask questions with automatic session tracking.",
 };
 
 export default function RootLayout({ children }: { children: ReactNode }) {
@@ -28,7 +30,11 @@ export default function RootLayout({ children }: { children: ReactNode }) {
         className={`${inter.variable} ${jetbrainsMono.variable} antialiased`}
       >
         <WorkspaceProvider>
-          <AppShell>{children}</AppShell>
+          <AuthProvider>
+            <AppShell>
+              <AuthGate>{children}</AuthGate>
+            </AppShell>
+          </AuthProvider>
         </WorkspaceProvider>
       </body>
     </html>

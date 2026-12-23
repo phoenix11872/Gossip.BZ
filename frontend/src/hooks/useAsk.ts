@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { askQuestion } from "@/lib/api-client";
-import type { AskFilter, AskRequest, AskResult, ChatTurn, SessionMessage } from "@/lib/types";
+import type { AskRequest, AskResult, ChatTurn, SessionMessage } from "@/lib/types";
 import { isAbortError, validateOptionalIdentifier } from "@/lib/validation";
 
 interface UseAskOptions {
@@ -12,32 +12,14 @@ interface UseAskOptions {
   onTurnComplete?: (result: AskResult) => void;
 }
 
-interface SendOptions {
-  topK?: number;
-  filters?: AskFilter;
-}
-
 interface UseAskResult {
   turns: ChatTurn[];
   isAsking: boolean;
   error: string | null;
-  send: (question: string, options?: SendOptions) => Promise<void>;
+  send: (question: string) => Promise<void>;
   cancel: () => void;
   resetTurns: () => void;
   hydrateFromSession: (messages: SessionMessage[]) => void;
-}
-
-function buildFilterPayload(filters?: AskFilter): AskFilter | undefined {
-  if (!filters) {
-    return undefined;
-  }
-  const documentUid = filters.documentUid?.trim() || undefined;
-  const fileName = filters.fileName?.trim() || undefined;
-  const section = filters.section?.trim() || undefined;
-  if (!documentUid && !fileName && !section) {
-    return undefined;
-  }
-  return { documentUid, fileName, section };
 }
 
 export function useAsk({
@@ -91,7 +73,7 @@ export function useAsk({
   }, []);
 
   const send = useCallback(
-    async (rawQuestion: string, options: SendOptions = {}) => {
+    async (rawQuestion: string) => {
       const question = rawQuestion.trim();
       if (!question) {
         setError("Question is required");
@@ -145,13 +127,6 @@ export function useAsk({
       }
       if (sessionId.trim()) {
         payload.sessionId = sessionId.trim();
-      }
-      if (options.topK && options.topK > 0) {
-        payload.topK = options.topK;
-      }
-      const cleanFilters = buildFilterPayload(options.filters);
-      if (cleanFilters) {
-        payload.filters = cleanFilters;
       }
 
       try {

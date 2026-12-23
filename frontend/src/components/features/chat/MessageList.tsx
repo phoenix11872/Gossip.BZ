@@ -1,23 +1,23 @@
 "use client";
 
 import { useEffect, useRef } from "react";
-import { MessageSquareText, Sparkles } from "lucide-react";
+import { FileUp, MessageSquareText } from "lucide-react";
+import { Button } from "@/components/ui/Button";
 import { EmptyState } from "@/components/ui/EmptyState";
 import type { ChatTurn } from "@/lib/types";
 import { MessageBubble } from "./MessageBubble";
 
-const SAMPLE_PROMPTS = [
-  "How do we prevent thundering herd failures?",
-  "How does vector indexing work in sample.md?",
-  "What cache eviction strategies should I consider?",
-];
-
 interface MessageListProps {
   turns: ChatTurn[];
-  onPickPrompt: (prompt: string) => void;
+  hasDocuments: boolean;
+  onUploadClick: () => void;
 }
 
-export function MessageList({ turns, onPickPrompt }: MessageListProps) {
+export function MessageList({
+  turns,
+  hasDocuments,
+  onUploadClick,
+}: MessageListProps) {
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -28,22 +28,19 @@ export function MessageList({ turns, onPickPrompt }: MessageListProps) {
     return (
       <EmptyState
         icon={<MessageSquareText className="h-5 w-5" />}
-        title="Start a Hybrid RAG Conversation"
-        description="Ask a question across your ingested documents. Inspect semantic cache hits, automatic natural-language filters, memory boosts, query rewrites, and source chunk citations on every turn."
+        title={hasDocuments ? "Ready for your questions" : "Upload a document to get started"}
+        description={
+          hasDocuments
+            ? "Ask anything about your uploaded documents below."
+            : "Upload a Markdown or text file from the Documents panel, then ask questions about it here."
+        }
         action={
-          <div className="flex flex-wrap justify-center gap-2">
-            {SAMPLE_PROMPTS.map((prompt) => (
-              <button
-                key={prompt}
-                type="button"
-                onClick={() => onPickPrompt(prompt)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300 transition-colors hover:border-indigo-500/40 hover:bg-zinc-800 hover:text-zinc-100"
-              >
-                <Sparkles className="h-3 w-3 text-indigo-400" />
-                {prompt}
-              </button>
-            ))}
-          </div>
+          !hasDocuments ? (
+            <Button variant="secondary" size="sm" onClick={onUploadClick}>
+              <FileUp className="h-3.5 w-3.5" />
+              Upload Document
+            </Button>
+          ) : undefined
         }
       />
     );

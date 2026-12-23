@@ -102,14 +102,15 @@ func (s *Service) Ask(ctx context.Context, userID, sessionID, question string, t
 	if s.cache != nil && len(recalledMemories) == 0 {
 		match := s.lookupSemanticCache(ctx, queryVec, filterKey, degraded)
 		if match != nil {
+			cachedAnswer, cachedSources := llm.ResolveGroundedResponse(match.Answer, match.Sources)
 			elapsed := time.Since(start)
 			savedCostMicros := match.LLMCostMicros
 			if savedCostMicros <= 0 {
 				savedCostMicros = s.costCalc.FallbackMicros()
 			}
 			s.recordCacheHit(ctx, elapsed, savedCostMicros, match.PromptTokens, match.CompletionTokens, degraded)
-			s.appendSessionTurn(ctx, sessionID, question, match.Answer, degraded)
-			s.scheduleMemoryExtraction(userID, sessionID, question, match.Answer)
+			s.appendSessionTurn(ctx, sessionID, question, cachedAnswer, degraded)
+			s.scheduleMemoryExtraction(userID, sessionID, question, cachedAnswer)
 			dist := match.Distance
 
 			var applied *AppliedFilters
@@ -125,9 +126,9 @@ func (s *Service) Ask(ctx context.Context, userID, sessionID, question string, t
 			return AskResult{
 				UserID:                 userID,
 				SessionID:              sessionID,
-				Answer:                 match.Answer,
+				Answer:                 cachedAnswer,
 				RewrittenQuestion:      rewrittenQuestion,
-				Sources:                match.Sources,
+				Sources:                cachedSources,
 				AppliedFilters:         applied,
 				ConversationSummarized: summarized,
 				Cached:                 true,
@@ -149,7 +150,7 @@ func (s *Service) Ask(ctx context.Context, userID, sessionID, question string, t
 		return AskResult{
 			UserID:                 userID,
 			SessionID:              sessionID,
-			Answer:                 "I couldn't find relevant information in the uploaded documents to answer your question.",
+			Answer:                 llm.DefaultNoInfoAnswer,
 			RewrittenQuestion:      rewrittenQuestion,
 			Sources:                []vectorstore.HIT{},
 			AppliedFilters:         appliedFilters,
@@ -167,14 +168,16 @@ func (s *Service) Ask(ctx context.Context, userID, sessionID, question string, t
 		return AskResult{}, fmt.Errorf("generate answer: %w", err)
 	}
 
+	answer, usedSources := llm.ResolveGroundedResponse(gen.Answer, relevant)
+
 	llmCostMicros := s.costCalc.CalculateMicros(gen.PromptTokens, gen.CompletionTokens)
 
 	fallbackUsed := appliedFilters != nil && appliedFilters.FallbackUnfiltered
 	if s.cache != nil && len(recalledMemories) == 0 && !fallbackUsed {
 		s.putSemanticCache(ctx, cache.Entry{
 			Question:         effectiveQuestion,
-			Answer:           gen.Answer,
-			Sources:          relevant,
+			Answer:           answer,
+			Sources:          usedSources,
 			Vector:           queryVec,
 			FilterKey:        filterKey,
 			PromptTokens:     gen.PromptTokens,
@@ -185,15 +188,15 @@ func (s *Service) Ask(ctx context.Context, userID, sessionID, question string, t
 
 	elapsed := time.Since(start)
 	s.recordCacheMiss(ctx, elapsed, llmCostMicros, degraded)
-	s.appendSessionTurn(ctx, sessionID, question, gen.Answer, degraded)
-	s.scheduleMemoryExtraction(userID, sessionID, question, gen.Answer)
+	s.appendSessionTurn(ctx, sessionID, question, answer, degraded)
+	s.scheduleMemoryExtraction(userID, sessionID, question, answer)
 
 	return AskResult{
 		UserID:                 userID,
 		SessionID:              sessionID,
-		Answer:                 gen.Answer,
+		Answer:                 answer,
 		RewrittenQuestion:      rewrittenQuestion,
-		Sources:                relevant,
+		Sources:                usedSources,
 		AppliedFilters:         appliedFilters,
 		MemoriesUsed:           recalledMemories,
 		ConversationSummarized: summarized,

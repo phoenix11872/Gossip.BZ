@@ -38,7 +38,7 @@ function writeJson<T>(key: string, value: T): void {
 }
 
 export function readStoredUserId(): string {
-  return readJson<string>(STORAGE_KEYS.userId, "alice");
+  return readJson<string>(STORAGE_KEYS.userId, "");
 }
 
 export function writeStoredUserId(userId: string): void {

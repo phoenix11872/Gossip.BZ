@@ -10,8 +10,13 @@ import (
 
 type Config struct {
 	Port                          string
+	ClientURL                     string
 	RedisAddr                     string
 	RedisPassword                 string
+	PostgresDSN                   string
+	AuthSessionTTL                time.Duration
+	AuthCookieName                string
+	AuthCookieSecure              bool
 	GeminiAPIKey                  string
 	ChunkSize                     int
 	ChunkOverlap                  int
@@ -55,20 +60,25 @@ func Load() Config {
 	_ = godotenv.Load()
 	return Config{
 		Port:                         GetEnv("PORT", "8080"),
+		ClientURL:                    GetEnv("clientUrl", "http://localhost:3000"),
 		RedisAddr:                    GetEnv("REDIS_ADDR", "localhost:6379"),
 		RedisPassword:                os.Getenv("REDIS_PASSWORD"),
+		PostgresDSN:                  GetEnv("DATABASE_URL", "postgres://gossipz:gossipz@localhost:5432/gossipz?sslmode=disable"),
+		AuthSessionTTL:               GetEnvDuration("AUTH_SESSION_TTL", 24*time.Hour),
+		AuthCookieName:               GetEnv("AUTH_COOKIE_NAME", "gossipz_session"),
+		AuthCookieSecure:             GetEnvBool("AUTH_COOKIE_SECURE", false),
 		GeminiAPIKey:                 os.Getenv("GEMINI_API_KEY"),
-		ChunkSize:                    1000,
-		ChunkOverlap:                 200,
-		EmbeddingModel:               "gemini-embedding-001",
-		EmbeddingDim:                 768,
-		EmbedBatchSize:               100,
-		EmbedConcurrency:             4,
-		LLMModel:                     GetEnv("LLM_MODEL", "gemini-2.5-flash"),
-		LLMTemperature:               0.2,
-		DefaultTopK:                  5,
-		MaxTopK:                      10,
-		MaxDistance:                  0.75,
+		ChunkSize:                    GetEnvInt("CHUNK_SIZE", 1000),
+		ChunkOverlap:                 GetEnvNonNegativeInt("CHUNK_OVERLAP", 200),
+		EmbeddingModel:               GetEnv("EMBEDDING_MODEL", "gemini-embedding-001"),
+		EmbeddingDim:                 GetEnvInt("EMBEDDING_DIM", 768),
+		EmbedBatchSize:               GetEnvInt("EMBED_BATCH_SIZE", 100),
+		EmbedConcurrency:             GetEnvInt("EMBED_CONCURRENCY", 4),
+		LLMModel:                     GetEnv("LLM_MODEL", "gemini-3.5-flash-lite"),
+		LLMTemperature:               GetEnvFloat32("LLM_TEMPERATURE", 0.2),
+		DefaultTopK:                  GetEnvInt("DEFAULT_TOP_K", 5),
+		MaxTopK:                      GetEnvInt("MAX_TOP_K", 10),
+		MaxDistance:                  GetEnvFloat32("MAX_DISTANCE", 0.75),
 		CacheSimilarityThreshold:     GetEnvFloat32("CACHE_SIMILARITY_THRESHOLD", 0.15),
 		CacheTTL:                     GetEnvDuration("CACHE_TTL", 24*time.Hour),
 		SessionTTL:                   GetEnvDuration("SESSION_TTL", 24*time.Hour),
@@ -147,6 +157,18 @@ func GetEnvInt(key string, fallback int) int {
 	}
 	parsed, err := strconv.Atoi(v)
 	if err != nil || parsed <= 0 {
+		return fallback
+	}
+	return parsed
+}
+
+func GetEnvNonNegativeInt(key string, fallback int) int {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback
+	}
+	parsed, err := strconv.Atoi(v)
+	if err != nil || parsed < 0 {
 		return fallback
 	}
 	return parsed

@@ -29,7 +29,7 @@ interface WorkspaceSnapshot {
 }
 
 const SERVER_SNAPSHOT: WorkspaceSnapshot = {
-  userId: "alice",
+  userId: "",
   sessionId: "session-demo",
   savedSessions: ["session-demo"],
   documents: [],

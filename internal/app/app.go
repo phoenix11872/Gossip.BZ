@@ -8,8 +8,10 @@ import (
 	"net/http"
 	"time"
 
+	"Gossipz.BZ/handlers"
 	chunking "Gossipz.BZ/internal/Chunking"
 	ingest_service "Gossipz.BZ/internal/Service"
+	"Gossipz.BZ/internal/auth"
 	"Gossipz.BZ/internal/cache"
 	"Gossipz.BZ/internal/config"
 	internalEmbeddings "Gossipz.BZ/internal/embeddings"
@@ -26,6 +28,7 @@ import (
 type App struct {
 	Server       *http.Server
 	rdb          *redis.Client
+	authStore    auth.Store
 	memoryClient memory.Store
 	svc          *ingest_service.Service
 }
@@ -36,6 +39,7 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 		return nil, err
 	}
 
+	var authStore auth.Store
 	var memClient memory.Store
 	var svc *ingest_service.Service
 
@@ -50,9 +54,29 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 			if memClient != nil {
 				_ = memClient.Close()
 			}
+			if authStore != nil {
+				_ = authStore.Close()
+			}
 			_ = rdb.Close()
 		}
 	}()
+
+	pgStore, err := auth.NewPostgresStore(ctx, cfg.PostgresDSN)
+	if err != nil {
+		return nil, err
+	}
+	authStore = pgStore
+
+	schemaCtx, cancelSchema := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelSchema()
+	if err := authStore.EnsureSchema(schemaCtx); err != nil {
+		return nil, err
+	}
+
+	authSvc, err := auth.NewService(authStore, cfg.AuthSessionTTL)
+	if err != nil {
+		return nil, fmt.Errorf("create auth service: %w", err)
+	}
 
 	genaiClient, err := newGenAIClient(ctx, cfg)
 	if err != nil {
@@ -171,7 +195,13 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 		return nil, fmt.Errorf("create service: %w", err)
 	}
 
-	handler, err := router.ServerRoutes(svc)
+	handler, err := router.ServerRoutes(svc, authSvc, router.Options{
+		ClientURL: cfg.ClientURL,
+		Cookie: handlers.CookieConfig{
+			Name:   cfg.AuthCookieName,
+			Secure: cfg.AuthCookieSecure,
+		},
+	})
 	if err != nil {
 		return nil, fmt.Errorf("build routes: %w", err)
 	}
@@ -188,6 +218,7 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 	return &App{
 		Server:       srv,
 		rdb:          rdb,
+		authStore:    authStore,
 		memoryClient: memClient,
 		svc:          svc,
 	}, nil
@@ -205,6 +236,11 @@ func (a *App) Close() error {
 	if a.memoryClient != nil {
 		if err := a.memoryClient.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("close memory client: %w", err))
+		}
+	}
+	if a.authStore != nil {
+		if err := a.authStore.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close auth store: %w", err))
 		}
 	}
 	if a.rdb != nil {

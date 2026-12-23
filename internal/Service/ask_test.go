@@ -939,6 +939,117 @@ func TestServiceSessionAndMemoryLifecycle(t *testing.T) {
 	}
 }
 
+func TestServiceAsk_OmitSourcesWhenDocumentsDoNotContainAnswer(t *testing.T) {
+	emb := &mockEmbedder{queryVec: []float32{0.1, 0.2, 0.3}}
+	store := &mockStore{
+		hits: []vectorstore.HIT{
+			{DocumentUid: "doc-1", FileName: "company-handbook.md", SectionHeading: "Sick Leave", Text: "10 paid sick days.", Index: 0, Distance: 0.48},
+			{DocumentUid: "doc-1", FileName: "company-handbook.md", SectionHeading: "Remote Policy", Text: "Hybrid-first.", Index: 1, Distance: 0.52},
+		},
+	}
+
+	t.Run("SOURCES_USED NONE returns empty sources and caches empty sources", func(t *testing.T) {
+		gen := &mockGenerator{
+			result: llm.GenerateResult{
+				Answer: "The provided document context does not contain information about the current weather in Paris.\nSOURCES_USED: NONE",
+			},
+		}
+		semCache := &mockCache{}
+		sessions := newMockSessionStore()
+
+		svc, err := New(
+			&mockChunker{}, emb, store, gen, semCache, nil, cache.CostCalculator{},
+			5, 10, 0.75, 0.15,
+			SessionOptions{Store: sessions}, MemoryOptions{}, HybridOptions{}, ResilienceOptions{},
+		)
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		defer svc.Close(context.Background())
+
+		res, err := svc.Ask(context.Background(), "", "sess-weather", "What is the current weather in Paris?", 5, nil)
+		if err != nil {
+			t.Fatalf("Ask() error = %v", err)
+		}
+		wantAns := "The provided document context does not contain information about the current weather in Paris."
+		if res.Answer != wantAns {
+			t.Fatalf("Answer = %q, want %q", res.Answer, wantAns)
+		}
+		if len(res.Sources) != 0 {
+			t.Fatalf("expected 0 sources when answer not in docs, got %d: %+v", len(res.Sources), res.Sources)
+		}
+		if len(semCache.lastPut.Sources) != 0 {
+			t.Fatalf("expected semantic cache entry to store 0 sources, got %d", len(semCache.lastPut.Sources))
+		}
+		if semCache.lastPut.Answer != wantAns {
+			t.Fatalf("expected metadata stripped from cached answer, got %q", semCache.lastPut.Answer)
+		}
+		if hist := sessions.histories["sess-weather"]; len(hist) != 2 || hist[1].Content != wantAns {
+			t.Fatalf("expected metadata stripped from session history, got %+v", hist)
+		}
+	})
+
+	t.Run("SOURCES_USED subset returns only used chunks", func(t *testing.T) {
+		gen := &mockGenerator{
+			result: llm.GenerateResult{
+				Answer: "Acme Cloud is hybrid-first [company-handbook.md].\nSOURCES_USED: 2",
+			},
+		}
+
+		svc, err := New(
+			&mockChunker{}, emb, store, gen, nil, nil, cache.CostCalculator{},
+			5, 10, 0.75, 0.15,
+			SessionOptions{}, MemoryOptions{}, HybridOptions{}, ResilienceOptions{},
+		)
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		defer svc.Close(context.Background())
+
+		res, err := svc.Ask(context.Background(), "", "", "What is the remote policy?", 5, nil)
+		if err != nil {
+			t.Fatalf("Ask() error = %v", err)
+		}
+		if len(res.Sources) != 1 || res.Sources[0].SectionHeading != "Remote Policy" {
+			t.Fatalf("expected only Remote Policy chunk, got %+v", res.Sources)
+		}
+	})
+
+	t.Run("stale cached refusal entry has sources stripped on cache hit", func(t *testing.T) {
+		semCache := &mockCache{
+			match: &cache.Match{
+				Entry: cache.Entry{
+					Question: "What is the current weather in Paris?",
+					Answer:   "The provided document context does not contain information about the current weather in Paris.",
+					Sources:  store.hits,
+				},
+				Distance: 0.02,
+			},
+		}
+
+		svc, err := New(
+			&mockChunker{}, emb, store, &mockGenerator{}, semCache, nil, cache.CostCalculator{},
+			5, 10, 0.75, 0.15,
+			SessionOptions{}, MemoryOptions{}, HybridOptions{}, ResilienceOptions{},
+		)
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		defer svc.Close(context.Background())
+
+		res, err := svc.Ask(context.Background(), "", "", "What is the current weather in Paris?", 5, nil)
+		if err != nil {
+			t.Fatalf("Ask() error = %v", err)
+		}
+		if !res.Cached {
+			t.Fatalf("expected Cached=true")
+		}
+		if len(res.Sources) != 0 {
+			t.Fatalf("expected stale cached refusal sources stripped, got %d", len(res.Sources))
+		}
+	})
+}
+
 func containsString(items []string, target string) bool {
 	for _, s := range items {
 		if s == target {

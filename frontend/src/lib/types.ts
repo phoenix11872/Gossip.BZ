@@ -42,8 +42,6 @@ export interface AskRequest {
   userId?: string;
   sessionId?: string;
   question: string;
-  topK?: number;
-  filters?: AskFilter;
 }
 
 export interface AskResult {
@@ -84,6 +82,9 @@ export interface SessionHistoryResponse {
   summary?: string;
   messages: SessionMessage[];
   count: number;
+  ttlSeconds: number;
+  remainingTtlSeconds: number;
+  expiresAt?: string;
 }
 
 export interface ClearSessionResponse {
@@ -159,4 +160,23 @@ export interface ChatTurn {
   meta?: AskResult;
   pending?: boolean;
   error?: string;
+}
+
+export interface AuthUser {
+  id: string;
+  username: string;
+  createdAt: string;
+}
+
+export interface AuthCredentialsRequest {
+  username: string;
+  password: string;
+}
+
+export interface AuthResponse {
+  user: AuthUser;
+}
+
+export interface LogoutResponse {
+  loggedOut: boolean;
 }

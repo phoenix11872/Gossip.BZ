@@ -111,3 +111,24 @@ func TestMessageJSONRoundTrip(t *testing.T) {
 		t.Fatalf("round-trip mismatch: got %+v, want %+v", decoded, orig)
 	}
 }
+
+func TestResolveRemainingTTL(t *testing.T) {
+	tests := []struct {
+		name string
+		ttls []time.Duration
+		want time.Duration
+	}{
+		{name: "missing keys", ttls: []time.Duration{-2 * time.Nanosecond, -2 * time.Nanosecond}, want: 0},
+		{name: "no expiry keys", ttls: []time.Duration{-1 * time.Nanosecond, -2 * time.Nanosecond}, want: 0},
+		{name: "single active key", ttls: []time.Duration{45 * time.Minute, -2 * time.Nanosecond}, want: 45 * time.Minute},
+		{name: "picks longest remaining ttl", ttls: []time.Duration{10 * time.Minute, 2 * time.Hour}, want: 2 * time.Hour},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := resolveRemainingTTL(tc.ttls...); got != tc.want {
+				t.Fatalf("resolveRemainingTTL(%v) = %v, want %v", tc.ttls, got, tc.want)
+			}
+		})
+	}
+}
