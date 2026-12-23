@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-tests:
+    name: Go Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Download dependencies
+        run: go mod download
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit tests
+        run: go test -v -race -count=1 -covermode=atomic -coverprofile=coverage.out ./...
+
+      - name: Publish coverage summary
+        if: success()
+        run: |
+          TOTAL=$(go tool cover -func=coverage.out | awk '/^total:/ {print $3}')
+          {
+            echo "### Go Unit Test Coverage"
+            echo ""
+            echo "**Total statement coverage:** \`${TOTAL}\`"
+            echo ""
+            echo "<details><summary>Per-function coverage breakdown</summary>"
+            echo ""
+            echo '```text'
+            go tool cover -func=coverage.out
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-coverage
+          path: coverage.out
+          retention-days: 14
+
+      - name: Verify build
+        run: go build ./...
