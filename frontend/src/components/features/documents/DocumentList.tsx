@@ -31,7 +31,7 @@ export function DocumentList({
     <Card>
       <CardHeader
         title="Ingested Corpus History"
-        description="Documents uploaded from this browser session. Click Query to pre-fill hybrid metadata filters in Chat."
+        description="Documents uploaded from this browser session. Click Query to pre-fill metadata filters in Chat."
         action={<Badge tone="neutral">{documents.length} tracked</Badge>}
       />
       <CardContent>

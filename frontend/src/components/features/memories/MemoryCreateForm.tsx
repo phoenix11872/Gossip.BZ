@@ -77,7 +77,7 @@ export function MemoryCreateForm({
           </div>
 
           <TagInput
-            label="Topics (used for hybrid section boost)"
+            label="Topics (used for section boost)"
             placeholder="eviction, stampedes..."
             values={topics}
             onChange={setTopics}

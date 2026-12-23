@@ -108,4 +108,48 @@ func TestResolveGroundedResponse(t *testing.T) {
 			t.Fatalf("expected 0 sources, got %d", len(sources))
 		}
 	})
+
+	t.Run("SOURCES_USED empty brackets and zero clear sources", func(t *testing.T) {
+		for _, suffix := range []string{"SOURCES_USED: []", "SOURCES_USED: 0"} {
+			ans, sources := ResolveGroundedResponse("No relevant policy found.\n"+suffix, hits)
+			if ans != "No relevant policy found." {
+				t.Fatalf("for %q: answer = %q", suffix, ans)
+			}
+			if len(sources) != 0 {
+				t.Fatalf("for %q: expected 0 sources, got %d", suffix, len(sources))
+			}
+		}
+	})
+
+	t.Run("markdown formatted SOURCES_USED selects referenced hits", func(t *testing.T) {
+		raw := "Review sick leave and remote policy.\n**SOURCES_USED**: [1, 2]"
+		ans, sources := ResolveGroundedResponse(raw, hits)
+		if ans != "Review sick leave and remote policy." {
+			t.Fatalf("unexpected answer: %q", ans)
+		}
+		if len(sources) != 2 || sources[0].Index != 0 || sources[1].Index != 1 {
+			t.Fatalf("expected hits 1 and 2, got %+v", sources)
+		}
+	})
+
+	t.Run("out of range SOURCES_USED indices fall back to inline citations", func(t *testing.T) {
+		raw := "Use Bearer tokens [api-reference.md].\nSOURCES_USED: 99"
+		ans, sources := ResolveGroundedResponse(raw, hits)
+		if ans != "Use Bearer tokens [api-reference.md]." {
+			t.Fatalf("unexpected answer: %q", ans)
+		}
+		if len(sources) != 1 || sources[0].FileName != "api-reference.md" {
+			t.Fatalf("expected inline citation fallback to api-reference.md, got %+v", sources)
+		}
+	})
+
+	t.Run("empty hits with explicit none returns default no info answer", func(t *testing.T) {
+		ans, sources := ResolveGroundedResponse("SOURCES_USED: NONE", nil)
+		if ans != DefaultNoInfoAnswer {
+			t.Fatalf("answer = %q, want %q", ans, DefaultNoInfoAnswer)
+		}
+		if len(sources) != 0 {
+			t.Fatalf("expected 0 sources, got %d", len(sources))
+		}
+	})
 }

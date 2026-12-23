@@ -14,29 +14,41 @@ type Embedder interface {
 	EmbedQuery(ctx context.Context, query string) ([]float32, error)
 }
 
+type embedContentClient interface {
+	EmbedContent(ctx context.Context, model string, contents []*genai.Content, config *genai.EmbedContentConfig) (*genai.EmbedContentResponse, error)
+}
+
 type GeminiEmbedder struct {
-	client    *genai.Client
-	model     string
-	batchSize int
-	outputDim *int32
+	models      embedContentClient
+	model       string
+	batchSize   int
+	outputDim   *int32
 	concurrency int
 }
-func NewGeminiEmbedder(client *genai.Client, model string, batchSize int, outputDim *int32, concurrency int)(*GeminiEmbedder, error){
-	if client == nil{
+
+func NewGeminiEmbedder(client *genai.Client, model string, batchSize int, outputDim *int32, concurrency int) (*GeminiEmbedder, error) {
+	if client == nil {
 		return nil, fmt.Errorf("genai client is required")
 	}
-	if model == ""{
+	return newGeminiEmbedderWithModels(client.Models, model, batchSize, outputDim, concurrency)
+}
+
+func newGeminiEmbedderWithModels(models embedContentClient, model string, batchSize int, outputDim *int32, concurrency int) (*GeminiEmbedder, error) {
+	if models == nil {
+		return nil, fmt.Errorf("genai client is required")
+	}
+	if model == "" {
 		return nil, fmt.Errorf("embediing model is required")
 	}
-	if batchSize <=0{
+	if batchSize <= 0 {
 		batchSize = defaultBatchSize
 	}
 
 	return &GeminiEmbedder{
-		client: client,
-		model: model,
-		batchSize: batchSize,
-		outputDim: outputDim,
+		models:      models,
+		model:       model,
+		batchSize:   batchSize,
+		outputDim:   outputDim,
 		concurrency: concurrency,
-	},nil
+	}, nil
 }

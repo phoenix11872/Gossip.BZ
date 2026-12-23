@@ -1,7 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type DragEvent } from "react";
-import { CheckCircle2, FileText, FileUp, Trash2, UploadCloud } from "lucide-react";
+import Link from "next/link";
+import { Activity, CheckCircle2, FileText, FileUp, Trash2, UploadCloud } from "lucide-react";
 import { useWorkspace } from "@/context/WorkspaceContext";
 import { useAsk } from "@/hooks/useAsk";
 import { useDocuments } from "@/hooks/useDocuments";
@@ -142,13 +143,23 @@ export function ChatWorkspace() {
 
   return (
     <div className="space-y-5">
-      <div>
-        <h1 className="text-xl font-semibold tracking-tight text-zinc-100">
-          Ask Your Documents
-        </h1>
-        <p className="mt-1 text-xs text-zinc-400">
-          Upload a Markdown or text file and ask questions about its contents.
-        </p>
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight text-zinc-100">
+            Ask Your Documents
+          </h1>
+          <p className="mt-1 text-xs text-zinc-400">
+            Upload a Markdown or text file and ask questions about its contents.
+          </p>
+        </div>
+
+        <Link
+          href="/observability"
+          className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-zinc-700/80 bg-zinc-900 px-3 text-xs font-medium text-zinc-100 transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400/70"
+        >
+          <Activity className="h-3.5 w-3.5 text-indigo-400" />
+          Metrics Dashboard
+        </Link>
       </div>
 
       {sessionError ? <ErrorBanner message={sessionError} /> : null}

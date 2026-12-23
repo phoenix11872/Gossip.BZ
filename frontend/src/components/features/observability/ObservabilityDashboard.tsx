@@ -1,7 +1,8 @@
 "use client";
 
 import { useState } from "react";
-import { RefreshCw } from "lucide-react";
+import Link from "next/link";
+import { ArrowLeft, RefreshCw } from "lucide-react";
 import { useHealth } from "@/hooks/useHealth";
 import { useMetrics } from "@/hooks/useMetrics";
 import { Button } from "@/components/ui/Button";
@@ -37,6 +38,13 @@ export function ObservabilityDashboard() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <Link
+            href="/"
+            className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-zinc-700/80 bg-zinc-900 px-3 text-xs font-medium text-zinc-100 transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400/70"
+          >
+            <ArrowLeft className="h-3.5 w-3.5 text-indigo-400" />
+            Back to Chat
+          </Link>
           {health.lastCheckedAt ? (
             <span className="text-[11px] text-zinc-500">
               Updated {formatTimestamp(health.lastCheckedAt)}

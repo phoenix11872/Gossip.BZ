@@ -59,7 +59,7 @@ func (e *GeminiEmbedder) embedBatch(ctx context.Context, taskType string, inputs
 				contents = append(contents, genai.NewContentFromText(text, genai.RoleUser))
 			}
 
-			resp, err := e.client.Models.EmbedContent(ctx, e.model, contents, cfg)
+			resp, err := e.models.EmbedContent(ctx, e.model, contents, cfg)
 			if err != nil {
 				return fmt.Errorf("embed batch [%d:%d]: %w", start, end, err)
 			}

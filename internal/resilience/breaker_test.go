@@ -2,6 +2,8 @@ package resilience
 
 import (
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -55,5 +57,57 @@ func TestBreakerTransitions(t *testing.T) {
 	snap := b.Snapshot()
 	if snap.ConsecutiveFailures != 0 || snap.LastError != "" || snap.State != StateClosed {
 		t.Fatalf("unexpected snapshot after recovery: %+v", snap)
+	}
+}
+
+func TestBreaker_ConcurrentHalfOpenSingleProbe(t *testing.T) {
+	var currentUnix atomic.Int64
+	base := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	currentUnix.Store(base.UnixNano())
+
+	b := NewBreaker("cache", 1, 5*time.Second)
+	b.now = func() time.Time { return time.Unix(0, currentUnix.Load()).UTC() }
+
+	b.RecordFailure(errors.New("down"))
+	if b.State() != StateOpen {
+		t.Fatalf("expected open state, got %s", b.State())
+	}
+
+	currentUnix.Store(base.Add(5 * time.Second).UnixNano())
+
+	const workers = 50
+	start := make(chan struct{})
+	var allowed atomic.Int32
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			<-start
+			if b.Allow() {
+				allowed.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if allowed.Load() != 1 {
+		t.Fatalf("expected exactly 1 half-open probe allowed, got %d", allowed.Load())
+	}
+}
+
+func TestBreaker_NilReceiverSafety(t *testing.T) {
+	var b *Breaker
+	if !b.Allow() {
+		t.Fatalf("expected nil breaker to allow")
+	}
+	b.RecordFailure(errors.New("ignored"))
+	b.RecordSuccess()
+	if b.State() != StateClosed {
+		t.Fatalf("expected nil breaker state closed, got %s", b.State())
+	}
+	if snap := b.Snapshot(); snap.State != StateClosed {
+		t.Fatalf("expected nil breaker snapshot closed, got %+v", snap)
 	}
 }

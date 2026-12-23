@@ -32,7 +32,7 @@ export function FilterBar({
         <div className="flex items-center gap-2">
           <Filter className="h-4 w-4 text-indigo-400" />
           <span className="text-xs font-semibold text-zinc-200">
-            Hybrid Search Filters
+            Search Filters
           </span>
           {activeCount > 0 ? (
             <Badge tone="accent">{activeCount} active</Badge>
